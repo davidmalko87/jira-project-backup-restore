@@ -36,12 +36,22 @@ body:
       required: true
 
   - type: dropdown
+    id: install-method
+    attributes:
+      label: How did you install the tool?
+      options:
+        - PyPI (pip / pipx) — `jira-backup` command
+        - Git clone — `python main.py`
+    validations:
+      required: true
+
+  - type: dropdown
     id: mode
     attributes:
       label: How were you running the tool?
       options:
         - Interactive menu
-        - CLI (--backup / --restore flags)
+        - CLI flags (--backup / --restore / --export-csv / --validate)
     validations:
       required: true
 
@@ -52,9 +62,14 @@ body:
       options:
         - Backup
         - Restore
+        - List existing backups
         - Validate backup
-        - Cleanup incomplete backups
         - Upload attachments
+        - Export backup to CSV
+        - Inspect backup details
+        - Test Jira connection
+        - Show current configuration
+        - Cleanup incomplete backups
         - Other
     validations:
       required: true
@@ -79,7 +94,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Run `python main.py`
+        1. Run `jira-backup` (or `python main.py` from a clone)
         2. Choose option ...
         3. Enter project key ...
         4. See error
@@ -90,5 +105,5 @@ body:
     id: logs
     attributes:
       label: Relevant log output
-      description: Paste the relevant section from the log file in `./backups/jira_tool_*.log`
+      description: Paste the relevant section from the log file `<BACKUP_ROOT>/jira_tool_*.log` (by default `./backups/` in the folder you ran the tool from)
       render: text
