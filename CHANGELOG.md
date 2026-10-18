@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ---
 
+## [1.5.1] - 2026-10-18
+
+### Changed
+- **README:** install from PyPI with `pip` or `pipx` (plus how to upgrade), run it with the `jira-backup` console
+  command, and where `.env`, output and logs live; the docs were re-checked against the CLI and corrected.
+- **CI:** pin `ruff<0.16` (0.16 changed its default rules and failed lint on unchanged code), and add a job that
+  builds the sdist and wheel, runs `twine check`, installs the wheel and runs `jira-backup --help`.
+
+Docs and CI only — no code changes.
+
+---
+
 ## [1.5.0] - 2026-06-02
 
 ### Fixed

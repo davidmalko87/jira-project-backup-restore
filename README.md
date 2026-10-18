@@ -109,7 +109,7 @@ From a clone, use `python main.py` in place of `jira-backup` — the flags are i
 
 ```
 ==================================================
-  Jira Backup & Restore Tool v1.5.0
+  Jira Backup & Restore Tool v1.5.1
 ==================================================
   Instance : https://your-domain.atlassian.net
   Auth     : API Token
