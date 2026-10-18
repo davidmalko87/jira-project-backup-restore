@@ -31,7 +31,7 @@ Jira Cloud has no built-in per-project backup/restore. The only native option wa
 | **Skip existing** | `--skip-existing` skips projects that already have a complete backup |
 | **Auto-cleanup** | Before a backup, that project's `<KEY>_*` folders without a `manifest.json` are deleted. A multi-project run deletes **every** folder in `BACKUP_ROOT` that has no `manifest.json`, not only backup folders — keep `BACKUP_ROOT` for backups only |
 | **Resumable restore** | Safely re-run an interrupted restore — already-processed items are skipped. An interrupted backup is not resumed: the next run deletes it and starts over |
-| **Memory efficient** | Issues stream directly to disk during backup — CLI `--backup` handles 18 000+ issues on a 1 GB host without OOM. Restore, CSV export and the menu's backup summaries load the whole `issues.json` into memory |
+| **Memory efficient** | Issues stream directly to disk during backup — CLI `--backup` handles 18 000+ issues on a 1 GB host without OOM. Restore, CSV export, and the menu's backup summaries and **Inspect backup details** load the whole `issues.json` into memory |
 | **Verified backups** | Detects silent truncation (count check), records SHA-256 checksums, and validates on demand |
 | **Dry-run mode** | Preview restore actions without writing anything to Jira — read-only lookups (user search, existing attachments) still call the API |
 | **Rate-limit aware** | Exponential backoff with `429 / Retry-After` detection |
@@ -74,7 +74,7 @@ pip install -r requirements.txt
 python main.py --help                         # same flags as jira-backup
 ```
 
-> **Where files live:** `jira-backup` reads `.env` from the folder you run it from (or the file given with `--env /abs/path/.env`), and needs that file even for `--validate` and `--export-csv`. Backups and a `jira_tool_<timestamp>.log` for every run go to `BACKUP_ROOT` (default `./backups`), which is resolved against the folder you run from, not the `.env` location — for cron, set an absolute `BACKUP_ROOT` (`~` is not expanded) or `cd` into a dedicated folder first. A clone behaves the same with `python main.py`.
+> **Where files live:** `jira-backup` reads `.env` from the folder you run it from (or the file given with `--env /abs/path/.env`), and needs that file even for `--validate` and `--export-csv`. Backups and a `jira_tool_<timestamp>.log` for every run go to `BACKUP_ROOT` (default `./backups`), which is resolved against the folder you run from, not the `.env` location — for cron, `cd` into a dedicated folder first, or pass an absolute `--env` path and set an absolute `BACKUP_ROOT` (`~` is not expanded). A clone behaves the same with `python main.py`.
 
 ### 2. Configure
 
@@ -157,7 +157,7 @@ jira-backup --export-csv backups/PROJ_20260322_143000                          #
 jira-backup --export-csv backups/PROJ_20260322_143000 --output-dir /tmp/report
 ```
 
-**CLI — validate a backup** (exit code 0 = OK, 1 = folder or `manifest.json` missing, 2 = problems found; for scripts/cron):
+**CLI — validate a backup** (exit code 0 = OK, 1 = backup folder, `manifest.json` or a valid `.env` missing, 2 = problems found; for scripts/cron):
 
 ```bash
 jira-backup --validate backups/PROJ_20260322_143000
@@ -283,7 +283,7 @@ All settings live in `.env` (see [Configure](#2-configure)). Variables already e
 | `JIRA_VERIFY_SSL` | No | `true` | Set `false` to skip SSL verification |
 | `BACKUP_ROOT` | No | `./backups` | Directory for backups and run logs; a relative path is resolved against the current folder (`~` is not expanded). Use a folder dedicated to backups — see **Auto-cleanup** |
 | `PAGE_SIZE` | No | `100` | Issues per API page (max 100) |
-| `MAX_RETRIES` | No | `3` | Max attempts per request, including the first (minimum 1) |
+| `MAX_RETRIES` | No | `3` | Max attempts per request, including the first; set it to 1 or more |
 | `READ_TIMEOUT` | No | `30` | HTTP read timeout in seconds for API calls; `0` = no timeout. Attachment downloads use a fixed 600 s read timeout, uploads none |
 | `API_DELAY` | No | `0.2` | Seconds to wait between API calls |
 | `CHUNK_SIZE` | No | `8192` | Bytes per chunk when streaming attachment downloads |
