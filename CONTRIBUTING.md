@@ -1,5 +1,19 @@
 # Contributing
 
+## Development setup
+
+```bash
+git clone https://github.com/davidmalko87/jira-project-backup-restore.git
+cd jira-project-backup-restore
+pip install -e ".[test]" ruff   # editable install + pytest + ruff
+ruff check .                    # lint, as CI runs it
+pytest -q                       # tests, as CI runs it
+```
+
+After the editable install, the `jira-backup` command runs your working copy; `python main.py` works too.
+
+---
+
 ## Versioning
 
 This project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`):
@@ -12,13 +26,20 @@ This project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH
 
 ### How to bump the version
 
-1. **Edit `jira_tool/__init__.py`** — the single source of truth:
+The version is stored in **two places that must always match**:
+
+1. **Edit `jira_tool/__init__.py`**:
    ```python
    __version__ = "1.2.2"   # update this line
    ```
    The version is automatically picked up by the interactive menu header and every backup manifest (`tool_version` field in `manifest.json`).
 
-2. **Add an entry to `CHANGELOG.md`** at the top of the file:
+2. **Edit `pyproject.toml`** — the static `version` field sets the version of the package that gets built and published to PyPI:
+   ```toml
+   version = "1.2.2"   # update this line
+   ```
+
+3. **Add an entry to `CHANGELOG.md`** at the top of the file:
    ```markdown
    ## [1.2.2] - YYYY-MM-DD
 
@@ -26,7 +47,7 @@ This project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH
    - Short description of the change.
    ```
 
-Both files must be updated together in the same commit as the change that warrants the bump.
+All three files must be updated together in the same commit as the change that warrants the bump.
 
 ---
 
@@ -36,12 +57,13 @@ Follow these steps in order every time a new version is ready:
 
 ### 1. Bump the version and update docs
 - `jira_tool/__init__.py` — update `__version__`
+- `pyproject.toml` — update `version` to the same value
 - `CHANGELOG.md` — add a new entry at the top
-- `README.md` — badges auto-update from PyPI, no manual change needed
+- `README.md` — update the version in the sample menu banner (`Jira Backup & Restore Tool vX.Y.Z`); the badges update automatically from PyPI
 
 ### 2. Commit and push
 ```bash
-git add jira_tool/__init__.py CHANGELOG.md
+git add jira_tool/__init__.py pyproject.toml CHANGELOG.md README.md
 git commit -m "Bump version to X.Y.Z"
 git push
 ```
@@ -53,13 +75,15 @@ git push
 - Body: paste the new section from `CHANGELOG.md`
 - Click **Publish release**
 
-### 4. Build and upload to PyPI
+### 4. PyPI upload runs automatically
+Pushing the `vX.Y.Z` tag (publishing the release creates it) triggers the **Publish to PyPI** workflow (`.github/workflows/publish.yml`). It builds the package and uploads it with PyPI trusted publishing — no API token is needed. Check that the run succeeded under **Actions**.
+
+Do **not** also upload with `twine`: once the workflow has published, PyPI rejects the same version with `File already exists`. Only if the workflow cannot run, upload by hand as a fallback:
+
 ```bash
 pip install --upgrade build twine
 python -m build
 python -m twine upload dist/*
 ```
-
-Enter your PyPI API token when prompted.
 
 > The PyPI version badge in the README updates automatically within a few minutes of upload.

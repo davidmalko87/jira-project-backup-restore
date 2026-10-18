@@ -13,6 +13,6 @@
 
 - [ ] Tested locally against a real Jira Cloud instance (or N/A)
 - [ ] `ruff check .` passes with no errors
-- [ ] `jira_tool/__init__.py` version bumped if code was changed
+- [ ] `jira_tool/__init__.py` and `pyproject.toml` version bumped (same value) if code was changed
 - [ ] `CHANGELOG.md` updated with the new version entry
 - [ ] README updated if new features or config options were added
