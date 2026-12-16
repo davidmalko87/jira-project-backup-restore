@@ -51,9 +51,41 @@ def setup_logging(log_dir: str = ".", name: str = "jira_tool") -> logging.Logger
     return logger
 
 
+_RESERVED_WINDOWS_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
 def sanitize_filename(name: str) -> str:
-    """Strip characters illegal in Windows/Linux filenames."""
-    return re.sub(r'[\\/:*?"<>|]', '_', name)
+    """Make an attachment filename safe as a literal Windows/Linux path
+    component.
+    """
+    # Control characters (tabs, newlines, ...) collapse to a single space
+    name = re.sub(r'[\x00-\x1f]+', ' ', name)
+    # Spaces are replaced outright rather than just trimmed from the end,
+    # since a trailing one (converted from a tab, or already there) would
+    # otherwise still be silently dropped by Windows instead of kept.
+    name = name.replace(" ", "_")
+    # Characters Windows forbids outright in any path component
+    name = re.sub(r'[\\/:*?"<>|]', '_', name)
+
+    # Trim a trailing dot before the extension, e.g. "file..txt" / "file.",
+    # which Windows also drops silently.
+    stem, dot, ext = name.rpartition(".")
+    if dot:
+        name = f"{stem.rstrip('.')}{dot}{ext}"
+    name = name.rstrip(".")
+
+    if not name:
+        name = "_"
+
+    # Reserved device names are illegal regardless of extension or case
+    if name.split(".")[0].upper() in _RESERVED_WINDOWS_NAMES:
+        name = f"_{name}"
+
+    return name
 
 
 def load_json(path: str) -> Any:
