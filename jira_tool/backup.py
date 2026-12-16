@@ -356,8 +356,13 @@ class BackupManager:
             "fields": ["*all"],
             "maxResults": self.config.page_size,
         }
+        expand: list[str] = []
+        if self.config.include_rendered_html:
+            expand.append("renderedFields")
         if self.config.include_changelog:
-            search_body["expand"] = "changelog"
+            expand.append("changelog")
+        if expand:
+            search_body["expand"] = ",".join(expand)
 
         issues_path = os.path.join(out_dir, "issues.json")
         lite_issues: list[dict] = []
@@ -380,6 +385,9 @@ class BackupManager:
                 total = data.get("total", 0)
 
                 for issue in batch:
+                    self._fill_truncated_comments(issue)
+                    self._fill_truncated_changelog(issue)
+
                     if not is_first:
                         f.write(",\n")
                     json.dump(issue, f, ensure_ascii=False)
@@ -423,6 +431,98 @@ class BackupManager:
             )
 
         return lite_issues
+
+    def _fill_truncated_comments(self, issue: dict) -> None:
+        """Fetch the rest of an issue's comments if the search response
+        truncated them."""
+        fields = issue.get("fields") or {}
+        comment_obj = fields.get("comment") or {}
+        comments = comment_obj.get("comments") or []
+        total = comment_obj.get("total", len(comments))
+        if total <= len(comments):
+            return
+
+        key = issue["key"]
+        params = (
+            {"expand": "renderedBody"}
+            if self.config.include_rendered_html else None
+        )
+        try:
+            full = self.client.paginate(
+                f"/rest/api/3/issue/{key}/comment",
+                params=params,
+                result_key="comments",
+            )
+        except JiraApiError as exc:
+            logger.warning(
+                "    Could not fetch full comments for %s "
+                "(%d/%d embedded): %s",
+                key, len(comments), total, exc,
+            )
+            return
+
+        raw_comments: list[dict] = []
+        rendered_comments: list[dict] = []
+        for c in full:
+            rendered_body = c.pop("renderedBody", None)
+            raw_comments.append(c)
+            if rendered_body is not None:
+                rendered_comments.append({**c, "body": rendered_body})
+
+        fields["comment"] = {
+            "startAt": 0,
+            "maxResults": len(raw_comments),
+            "total": len(raw_comments),
+            "comments": raw_comments,
+        }
+        issue["fields"] = fields
+        logger.info(
+            "    %s: comments were truncated (%d/%d) — fetched all %d",
+            key, len(comments), total, len(raw_comments),
+        )
+
+        if rendered_comments:
+            rendered_fields = issue.setdefault("renderedFields", {})
+            rendered_fields["comment"] = {
+                "startAt": 0,
+                "maxResults": len(rendered_comments),
+                "total": len(rendered_comments),
+                "comments": rendered_comments,
+            }
+
+    def _fill_truncated_changelog(self, issue: dict) -> None:
+        """Fetch the rest of an issue's changelog if ``expand=changelog``
+        truncated it."""
+        changelog = issue.get("changelog") or {}
+        histories = changelog.get("histories") or []
+        total = changelog.get("total", len(histories))
+        if total <= len(histories):
+            return
+
+        key = issue["key"]
+        try:
+            full = self.client.paginate(
+                f"/rest/api/3/issue/{key}/changelog",
+                result_key="values",
+            )
+        except JiraApiError as exc:
+            logger.warning(
+                "    Could not fetch full changelog for %s "
+                "(%d/%d embedded): %s",
+                key, len(histories), total, exc,
+            )
+            return
+
+        issue["changelog"] = {
+            "startAt": 0,
+            "maxResults": len(full),
+            "total": len(full),
+            "histories": full,
+        }
+        logger.info(
+            "    %s: changelog was truncated (%d/%d) — fetched all %d",
+            key, len(histories), total, len(full),
+        )
 
     def _backup_worklogs(
         self, issues: list[dict], out_dir: str,

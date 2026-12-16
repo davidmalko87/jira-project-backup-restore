@@ -38,6 +38,7 @@ class JiraConfig:
     include_attachments: bool = True
     include_changelog: bool = True
     include_worklogs: bool = True
+    include_rendered_html: bool = True
 
     # Standalone attachment uploader
     legacy_key_jql_template: str = ""
@@ -122,6 +123,7 @@ def load_config(env_path: str | None = None) -> JiraConfig:
         include_attachments=_bool("INCLUDE_ATTACHMENTS", True),
         include_changelog=_bool("INCLUDE_CHANGELOG", True),
         include_worklogs=_bool("INCLUDE_WORKLOGS", True),
+        include_rendered_html=_bool("INCLUDE_RENDERED_HTML", True),
         legacy_key_jql_template=os.getenv("LEGACY_KEY_JQL_TEMPLATE", ""),
     )
 
