@@ -29,7 +29,7 @@ from jira_tool.adf import text_to_adf
 from jira_tool.api_client import JiraApiError, JiraClient
 from jira_tool.config import JiraConfig
 from jira_tool.progress import ProgressTracker
-from jira_tool.utils import load_json
+from jira_tool.utils import load_attachment_name_map, load_json
 
 logger = logging.getLogger("jira_tool")
 
@@ -918,6 +918,7 @@ class RestoreManager:
             logger.warning("  attachments/ dir not found — skipping.")
             return
 
+        name_map = load_attachment_name_map(backup_dir)
         ok = fail = skip = 0
 
         for orig_key in sorted(os.listdir(att_base)):
@@ -951,9 +952,11 @@ class RestoreManager:
             for fname in files:
                 file_path = os.path.join(issue_dir, fname)
 
-                # Strip leading "id_" prefix to recover original
-                # filename (backup saves as "123_filename.png")
-                clean_name = (
+                # Prefer the exact original filename recorded at backup
+                # time (issues.json's local_filename). Older backups
+                # don't have it — fall back to stripping the leading
+                # "id_" prefix, which only recovers the sanitized name.
+                clean_name = name_map.get(fname) or (
                     fname.split("_", 1)[-1]
                     if "_" in fname
                     else fname

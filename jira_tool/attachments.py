@@ -16,6 +16,7 @@ import os
 from jira_tool.api_client import JiraApiError, JiraClient
 from jira_tool.config import JiraConfig
 from jira_tool.progress import ProgressTracker
+from jira_tool.utils import load_attachment_name_map
 
 logger = logging.getLogger("jira_tool")
 
@@ -59,6 +60,11 @@ class AttachmentUploader:
         # Try to load key mapping from prior restore
         progress = ProgressTracker(backup_dir)
         key_mapping = progress.key_mapping
+
+        # Original filenames recorded at backup time (local_filename),
+        # keyed by the sanitized on-disk name — preferred over guessing
+        # the original name back from the sanitized one.
+        name_map = load_attachment_name_map(backup_dir)
 
         orig_keys = sorted(
             d for d in os.listdir(att_dir)
@@ -111,8 +117,11 @@ class AttachmentUploader:
             for fname in files:
                 file_path = os.path.join(issue_dir, fname)
 
-                # Strip "id_" prefix from backup filenames
-                clean_name = (
+                # Prefer the exact original filename recorded at backup
+                # time; fall back to stripping the leading "id_" prefix
+                # for backups made before that mapping existed (which
+                # only recovers the sanitized name, not the original).
+                clean_name = name_map.get(fname) or (
                     fname.split("_", 1)[-1]
                     if "_" in fname
                     else fname
