@@ -387,6 +387,7 @@ class BackupManager:
                 for issue in batch:
                     self._fill_truncated_comments(issue)
                     self._fill_truncated_changelog(issue)
+                    self._annotate_attachment_local_filenames(issue)
 
                     if not is_first:
                         f.write(",\n")
@@ -524,6 +525,22 @@ class BackupManager:
             key, len(histories), total, len(full),
         )
 
+    @staticmethod
+    def _annotate_attachment_local_filenames(issue: dict) -> None:
+        """Record the exact filename each attachment will be saved under.
+
+        Restore needs to re-upload attachments under their original Jira
+        filename, but the file on disk is sanitized for Windows and
+        prefixed with the attachment id — that transform isn't reliably
+        reversible (sanitization can be lossy), so the mapping is written
+        once, here, rather than guessed later from the sanitized name.
+        """
+        attachments = (issue.get("fields") or {}).get("attachment") or []
+        for att in attachments:
+            att_id = att.get("id", "")
+            filename = att.get("filename", "unknown")
+            att["local_filename"] = f"{att_id}_{sanitize_filename(filename)}"
+
     def _backup_worklogs(
         self, issues: list[dict], out_dir: str,
     ) -> None:
@@ -594,7 +611,9 @@ class BackupManager:
                 if not url:
                     continue
 
-                safe_name = f"{att_id}_{sanitize_filename(filename)}"
+                safe_name = att.get("local_filename") or (
+                    f"{att_id}_{sanitize_filename(filename)}"
+                )
                 dest = os.path.join(issue_dir, safe_name)
 
                 # Skip already-downloaded files (resumability)

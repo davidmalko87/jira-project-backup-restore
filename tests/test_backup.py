@@ -8,6 +8,7 @@ how truncated comments/changelogs get topped up from dedicated endpoints.
 """
 
 import json
+import os
 
 from jira_tool.api_client import JiraApiError
 from jira_tool.backup import BackupManager
@@ -281,3 +282,92 @@ def test_changelog_top_up_failure_keeps_truncated_page(tmp_path):
         saved = json.load(f)[0]
 
     assert len(saved["changelog"]["histories"]) == 100
+
+
+# ------------------------------------------------------------------
+# Attachment local_filename mapping — restore needs to know the exact
+# sanitized name each attachment was saved under, since sanitization
+# (e.g. spaces -> underscores) isn't reliably reversible.
+# ------------------------------------------------------------------
+
+def test_backup_issues_annotates_attachment_local_filenames(tmp_path):
+    issue = {
+        "key": "DEV-1",
+        "fields": {
+            "attachment": [
+                {"id": "123", "filename": "my file.txt", "content": "http://x"},
+            ],
+        },
+    }
+
+    class _OnePageClient(_FakeClient):
+        def post(self, path, body):
+            self.post_calls.append(body)
+            return {"issues": [issue], "total": 1, "nextPageToken": None}
+
+    client = _OnePageClient()
+    mgr = BackupManager(client, _config())
+
+    mgr._backup_issues("DEV", str(tmp_path))
+
+    with open(tmp_path / "issues.json", encoding="utf-8") as f:
+        saved = json.load(f)[0]
+
+    att = saved["fields"]["attachment"][0]
+    assert att["local_filename"] == "123_my_file.txt"
+
+
+class _FakeDownloadClient(_FakeClient):
+    """Records download_file() calls, always reports success."""
+
+    def __init__(self):
+        super().__init__()
+        self.downloads: list[tuple] = []
+
+    def download_file(self, url, dest):
+        self.downloads.append((url, dest))
+        return True
+
+
+def test_backup_attachments_uses_precomputed_local_filename(tmp_path):
+    issues = [{
+        "key": "DEV-1",
+        "fields": {
+            "attachment": [{
+                "id": "123",
+                "filename": "my file.txt",
+                "content": "http://x/file",
+                "local_filename": "123_my_file.txt",
+            }],
+        },
+    }]
+    client = _FakeDownloadClient()
+    mgr = BackupManager(client, _config())
+
+    mgr._backup_attachments(issues, str(tmp_path))
+
+    (_, dest), = client.downloads
+    assert os.path.basename(dest) == "123_my_file.txt"
+
+
+def test_backup_attachments_falls_back_without_local_filename(tmp_path):
+    """Older code paths / synthetic data without local_filename still
+    compute a safe name the same way _annotate_attachment_local_filenames
+    does."""
+    issues = [{
+        "key": "DEV-1",
+        "fields": {
+            "attachment": [{
+                "id": "123",
+                "filename": "my file.txt",
+                "content": "http://x/file",
+            }],
+        },
+    }]
+    client = _FakeDownloadClient()
+    mgr = BackupManager(client, _config())
+
+    mgr._backup_attachments(issues, str(tmp_path))
+
+    (_, dest), = client.downloads
+    assert os.path.basename(dest) == "123_my_file.txt"

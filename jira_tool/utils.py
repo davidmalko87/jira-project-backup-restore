@@ -120,3 +120,26 @@ def save_json(data: Any, path: str) -> None:
 def utc_now_iso() -> str:
     """Return current UTC time as ISO 8601 string."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def load_attachment_name_map(backup_dir: str) -> dict:
+    """Map each on-disk attachment filename to its true original Jira
+    filename, from issues.json's local_filename (recorded at backup time).
+
+    Sanitization for Windows-safe filenames can be lossy (e.g. spaces
+    become underscores), so the original name can't always be recovered
+    from the sanitized one — it has to be looked up instead. Backups made
+    before this mapping existed return an empty map here; callers then
+    fall back to the old id-prefix heuristic.
+    """
+    issues_path = os.path.join(backup_dir, "issues.json")
+    if not os.path.exists(issues_path):
+        return {}
+    issues = load_json(issues_path)
+    mapping: dict = {}
+    for issue in issues:
+        for att in (issue.get("fields") or {}).get("attachment") or []:
+            local_name = att.get("local_filename")
+            if local_name:
+                mapping[local_name] = att.get("filename", local_name)
+    return mapping

@@ -4,7 +4,9 @@
 """Offline tests for sanitize_filename: Jira attachment names that are
 not valid Windows path components (#35)."""
 
-from jira_tool.utils import sanitize_filename
+import json
+
+from jira_tool.utils import load_attachment_name_map, sanitize_filename
 
 
 def test_illegal_characters_replaced():
@@ -64,3 +66,47 @@ def test_empty_name_does_not_crash():
 
 def test_whitespace_only_name_does_not_crash():
     assert sanitize_filename("   ") == "___"
+
+
+# ------------------------------------------------------------------
+# load_attachment_name_map — restore needs the exact original Jira
+# filename for each sanitized on-disk attachment, since sanitization
+# (e.g. spaces -> underscores) isn't reliably reversible.
+# ------------------------------------------------------------------
+
+def _write_issues(tmp_path, issues):
+    (tmp_path / "issues.json").write_text(
+        json.dumps(issues), encoding="utf-8",
+    )
+
+
+def test_load_attachment_name_map_maps_sanitized_to_original(tmp_path):
+    _write_issues(tmp_path, [{
+        "key": "DEV-1",
+        "fields": {
+            "attachment": [{
+                "id": "123",
+                "filename": "my file.txt",
+                "local_filename": "123_my_file.txt",
+            }],
+        },
+    }])
+
+    mapping = load_attachment_name_map(str(tmp_path))
+
+    assert mapping == {"123_my_file.txt": "my file.txt"}
+
+
+def test_load_attachment_name_map_skips_attachments_without_local_filename(tmp_path):
+    _write_issues(tmp_path, [{
+        "key": "DEV-1",
+        "fields": {
+            "attachment": [{"id": "123", "filename": "my file.txt"}],
+        },
+    }])
+
+    assert load_attachment_name_map(str(tmp_path)) == {}
+
+
+def test_load_attachment_name_map_missing_issues_json_returns_empty(tmp_path):
+    assert load_attachment_name_map(str(tmp_path)) == {}
