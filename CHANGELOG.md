@@ -6,6 +6,52 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ---
 
+## [1.5.2] - 2026-12-23
+
+The backup and the restore now run in the test suite against a fake Jira, end to end. That turned up the bugs below.
+
+**Backups made with earlier versions hold at most 20 comments and 40 history entries per issue.** Make a new backup of
+every project you still can. `--validate` now tells which existing backups are affected, and `--skip-existing` no longer
+keeps them.
+
+### Fixed
+- **Backup lost comments and history without a word.** Jira's `/search/jql` returns only the first 20 comments and 40
+  history entries of an issue. The backup stored that and marked itself complete. The rest is now read from the issue
+  itself, and worklogs are read page by page.
+- **Backup said "complete" when data could not be read.** If the comments, history or worklogs of an issue can't be
+  read, the manifest now says `complete: false` and lists the issue under `verification.not_read`.
+- **A second restore run did not finish the job.** If an issue could not be created at first, its links, comments,
+  worklogs and attachments were skipped, and the phases were recorded as complete. When a later run created the issue,
+  they stayed missing. Now only finished items are recorded, so running the restore again also fills gaps that 1.5.1
+  left behind.
+- **Restricted comments and internal notes became public.** Comments and worklogs limited to a role or group were
+  restored for everyone, and internal notes of a service project as replies to the customer. They stay restricted now;
+  if the target has no such role or group, the item is reported as not restored.
+- **Restore reported success after failures.** It printed `[OK] Restore complete.` and exited with 0 whatever had
+  happened. It now lists what is missing and exits with 2, or with 1 if it could not start.
+- **A picture inside a comment made the whole comment fail**, and one in a description cost the description its
+  formatting. Jira refuses the file reference of another site. The picture is now replaced by its file name; the file
+  itself is restored as an attachment.
+- **Sub-tasks were recognised by their English name only**, so renamed and translated sub-task types could not be
+  created.
+- **An issue failed if the target has no priority or labels field on its create screen**, or if Jira's error answer
+  was longer than 300 characters. Refused optional fields are now left out one by one, with a warning.
+- **A second file with the same name was lost** when an upload was interrupted (pasted screenshots are often all called
+  `image.png`). Files are now compared by name and size, each one once. The same applies to **Upload attachments only**.
+- **A crash while saving `key_mapping.json` could duplicate every issue**: the half-written file was taken for an empty
+  one. State files are now replaced in one step, and a damaged one stops the restore.
+- **Restoring one backup into a second project did nothing** and reported success, because the state of the first
+  restore was still in the folder. The restore now stops and says which files to move.
+- **A failed user lookup was remembered as "no such user"**, and the first search hit was taken even if its address was
+  a different one.
+- **A lost connection ended the restore with a traceback.** It now stops with a message, and a second run goes on from
+  there.
+
+### Added
+- Warnings before a restore starts: issues whose security level will be lost, and backups that lack comments.
+
+---
+
 ## [1.5.1] - 2026-10-18
 
 ### Changed

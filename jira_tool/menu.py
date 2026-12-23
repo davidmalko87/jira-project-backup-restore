@@ -18,7 +18,7 @@ from jira_tool.export import (
     format_size,
     get_backup_statistics,
 )
-from jira_tool.progress import ProgressTracker
+from jira_tool.progress import ProgressTracker, RestoreError
 from jira_tool.restore import RestoreManager
 from jira_tool.utils import load_json
 
@@ -200,13 +200,15 @@ def _menu_restore(config: JiraConfig) -> None:
 
     session = build_session(config)
     client = JiraClient(session, config.jira_url, config)
-    progress = ProgressTracker(backup_dir, dry_run=dry_run)
-    manager = RestoreManager(client, config, progress)
-
-    manager.restore_project(
-        backup_dir, target_key,
-        dry_run=dry_run, phases=phases,
-    )
+    try:
+        progress = ProgressTracker(backup_dir, dry_run=dry_run)
+        manager = RestoreManager(client, config, progress)
+        manager.restore_project(
+            backup_dir, target_key,
+            dry_run=dry_run, phases=phases,
+        )
+    except RestoreError as exc:
+        print(f"\n  [!] {exc}")
     _pause()
 
 
@@ -311,6 +313,12 @@ def _print_validation_report(backup_dir: str) -> None:
 
     missing = result["missing"]
     failed = result["checksum_failed"]
+    cut = result["cut_issues"]
+    if cut:
+        print(
+            f"\n  CUT SHORT: {cut} issue(s) hold only part of their comments "
+            "or history.\n  Make a new backup to get the rest."
+        )
     if missing:
         print(f"\n  MISSING files ({len(missing)}):")
         for f in missing[:20]:
@@ -324,8 +332,10 @@ def _print_validation_report(backup_dir: str) -> None:
         if len(failed) > 20:
             print(f"    ... and {len(failed) - 20} more")
 
-    if not missing and not failed and flag is not False:
+    if not missing and not failed and not cut and flag is not False:
         print("\n  Backup is intact and complete.")
+    elif not missing and not failed and flag is not False:
+        print("\n  Files intact, but the backup is not complete.")
     elif not missing and not failed:
         print("\n  Files intact, but backup was flagged incomplete at capture.")
 
@@ -378,9 +388,12 @@ def _menu_upload_attachments(config: JiraConfig) -> None:
     client = JiraClient(session, config.jira_url, config)
     uploader = AttachmentUploader(client, config)
 
-    uploader.upload_from_backup(
-        backup_dir, target_key, dry_run=dry_run,
-    )
+    try:
+        uploader.upload_from_backup(
+            backup_dir, target_key, dry_run=dry_run,
+        )
+    except RestoreError as exc:
+        print(f"\n  [!] {exc}")
     _pause()
 
 

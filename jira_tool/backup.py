@@ -28,6 +28,13 @@ from jira_tool.utils import (
 
 logger = logging.getLogger("jira_tool")
 
+# Lengths at which search has been seen to cut an issue's lists: 20 comments,
+# 20 or 40 history entries. A list of exactly that length may be cut even if
+# the answer's `total` says otherwise.
+# https://community.developer.atlassian.com/t/83027 (RFC-61)
+# https://jira.atlassian.com/browse/JRACLOUD-96459
+SEARCH_LIST_LIMITS = (20, 40)
+
 
 def _force_rmtree(path: str) -> None:
     """Remove a directory tree, handling Windows read-only / permission errors."""
@@ -52,8 +59,8 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def _manifest_is_complete(backup_dir: str) -> bool:
-    """Return True if a backup's manifest marks it complete.
+def _is_complete_backup(backup_dir: str) -> bool:
+    """Return True if a backup's manifest marks it complete and it is.
 
     Manifests written before completeness verification existed have no
     ``complete`` flag and are treated as complete for backward compatibility.
@@ -62,7 +69,53 @@ def _manifest_is_complete(backup_dir: str) -> bool:
         manifest = load_json(os.path.join(backup_dir, "manifest.json"))
     except (OSError, ValueError):
         return False
-    return manifest.get("complete", True) is not False
+    return (
+        manifest.get("complete", True) is not False
+        and count_cut_issues(backup_dir) == 0
+    )
+
+
+def count_cut_issues(backup_dir: str) -> int:
+    """Count issues that hold fewer comments or history entries than Jira had.
+
+    Versions before 1.5.2 saved the lists as search returned them, which is
+    the first 20 comments and 40 history entries, and called it complete.
+    issues.json has one issue per line and can be larger than memory, so it
+    is read line by line. (Versions before 1.3.1 wrote it differently; their
+    backups are not checked.)
+    """
+    cut = 0
+    try:
+        with open(
+            os.path.join(backup_dir, "issues.json"), encoding="utf-8",
+        ) as f:
+            for line in f:
+                if not line.startswith("{"):
+                    continue
+                try:
+                    issue = json.loads(line.rstrip().rstrip(","))
+                except ValueError:
+                    continue
+                cut += any(
+                    len(block.get(name) or []) < (block.get("total") or 0)
+                    for block, name in _shortened_lists(issue)
+                )
+    except OSError:
+        return 0
+    return cut
+
+
+def _shortened_lists(issue: dict) -> list[tuple[dict, str]]:
+    """Return the parts of an issue that search may have cut, if present."""
+    fields = issue.get("fields") or {}
+    return [
+        (block, name)
+        for block, name in (
+            (fields.get("comment"), "comments"),
+            (issue.get("changelog"), "histories"),
+        )
+        if block
+    ]
 
 
 def validate_backup(backup_dir: str) -> dict:
@@ -83,6 +136,7 @@ def validate_backup(backup_dir: str) -> dict:
         "checksum_ok": 0,
         "checksum_failed": [],
         "verification": {},
+        "cut_issues": 0,
     }
 
     manifest_path = os.path.join(backup_dir, "manifest.json")
@@ -95,6 +149,7 @@ def validate_backup(backup_dir: str) -> dict:
     result["created_at"] = manifest.get("created_at", "?")
     result["complete_flag"] = manifest.get("complete")
     result["verification"] = manifest.get("verification", {})
+    result["cut_issues"] = count_cut_issues(backup_dir)
 
     files = manifest.get("files", [])
     checksums = manifest.get("checksums", {})
@@ -218,9 +273,7 @@ class BackupManager:
     def _find_existing_backup(self, project_key: str) -> str | None:
         """Return the most-recent complete backup dir for a project, or None.
 
-        A backup is considered complete when manifest.json is present and its
-        ``complete`` flag is not False (manifests written before completeness
-        verification have no flag and are treated as complete).
+        See ``_is_complete_backup`` for what counts as complete.
         """
         root = self.config.backup_root
         prefix = f"{project_key}_"
@@ -231,11 +284,11 @@ class BackupManager:
                 if d.startswith(prefix)
                 and os.path.isdir(os.path.join(root, d))
                 and os.path.exists(os.path.join(root, d, "manifest.json"))
-                and _manifest_is_complete(os.path.join(root, d))
             ]
         except FileNotFoundError:
             return None
-        return max(entries, key=os.path.getmtime) if entries else None
+        newest_first = sorted(entries, key=os.path.getmtime, reverse=True)
+        return next(filter(_is_complete_backup, newest_first), None)
 
     def _cleanup_incomplete_backups(self, project_key: str) -> None:
         """Delete all incomplete backup folders (no manifest.json) for a project."""
@@ -380,6 +433,7 @@ class BackupManager:
                 total = data.get("total", 0)
 
                 for issue in batch:
+                    self._fetch_cut_lists(issue)
                     if not is_first:
                         f.write(",\n")
                     json.dump(issue, f, ensure_ascii=False)
@@ -424,6 +478,39 @@ class BackupManager:
 
         return lite_issues
 
+    def _fetch_cut_lists(self, issue: dict) -> None:
+        """Replace an issue's comments and history with the full lists.
+
+        Search returns only the first part of each; the endpoints of the
+        issue itself return everything. If one can't be read, what search
+        returned is kept and the backup is marked incomplete.
+        """
+        for block, name in _shortened_lists(issue):
+            have = len(block.get(name) or [])
+            if (
+                have >= (block.get("total") or 0)
+                and have not in SEARCH_LIST_LIMITS
+            ):
+                continue
+            part, result_key = (
+                ("comment", "comments") if name == "comments"
+                else ("changelog", "values")
+            )
+            try:
+                block[name] = self.client.paginate(
+                    f"/rest/api/3/issue/{issue['key']}/{part}",
+                    result_key=result_key,
+                )
+            except JiraApiError as exc:
+                self._record_gap(issue["key"], name, exc)
+                continue
+            block["maxResults"] = block["total"] = len(block[name])
+
+    def _record_gap(self, key: str, what: str, exc: JiraApiError) -> None:
+        """Note data that could not be read, so the manifest can say so."""
+        logger.warning("    Could not read the %s of %s: %s", what, key, exc)
+        self._verification.setdefault("not_read", []).append(f"{key} {what}")
+
     def _backup_worklogs(
         self, issues: list[dict], out_dir: str,
     ) -> None:
@@ -439,16 +526,14 @@ class BackupManager:
         for i, issue in enumerate(issues, 1):
             key = issue["key"]
             try:
-                data = self.client.get(
+                logs = self.client.paginate(
                     f"/rest/api/3/issue/{key}/worklog",
+                    result_key="worklogs",
                 )
-                logs = data.get("worklogs", [])
                 if logs:
                     all_worklogs[key] = logs
             except JiraApiError as exc:
-                logger.warning(
-                    "    Worklog fetch failed for %s: %s", key, exc,
-                )
+                self._record_gap(key, "worklogs", exc)
 
             if i % 100 == 0 or i == total_issues:
                 logger.info(
@@ -624,6 +709,9 @@ class BackupManager:
     @staticmethod
     def _is_backup_complete(verification: dict) -> bool:
         """Decide the completeness flag from the verification counters."""
+        if verification.get("not_read"):
+            return False
+
         issues_expected = verification.get("issues_expected")
         issues_actual = verification.get("issues_actual", 0)
         if issues_expected is not None and issues_actual < issues_expected * 0.99:

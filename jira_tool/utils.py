@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -76,13 +77,36 @@ def load_json(path: str) -> Any:
 def save_json(data: Any, path: str) -> None:
     """Write data to a JSON file with pretty formatting.
 
+    The file is replaced in one step: a crash or a full disk leaves the old
+    version behind, never half of the new one.
+
     Args:
         data: Data to serialize.
         path: Output file path (directories created automatically).
     """
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    _replace_file(tmp_path, path)
+
+
+def _replace_file(src: str, dst: str, attempts: int = 20) -> None:
+    """Move src over dst, waiting while another program holds dst open.
+
+    On Windows a virus scanner or a sync client can lock a file for a moment
+    after each write, and the restore rewrites its state file for every item.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts:
+                raise
+            time.sleep(0.1)
 
 
 def utc_now_iso() -> str:

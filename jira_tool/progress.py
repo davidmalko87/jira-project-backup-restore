@@ -3,8 +3,8 @@
 
 """ProgressTracker persists restore state across runs.
 
-Manages key_mapping.json (old key -> new key), per-phase completion,
-per-item tracking, and user cache for email -> accountId resolution.
+Manages key_mapping.json (old key -> new key), the finished items of each
+phase, and user cache for email -> accountId resolution.
 """
 
 import logging
@@ -14,6 +14,10 @@ from typing import Any
 from jira_tool.utils import load_json, save_json
 
 logger = logging.getLogger("jira_tool")
+
+
+class RestoreError(Exception):
+    """A restore can't start or go on; the message tells the user why."""
 
 
 class ProgressTracker:
@@ -38,15 +42,16 @@ class ProgressTracker:
             self._progress: dict[str, Any] = {}
             self._user_cache: dict[str, str | None] = {}
         else:
-            self._key_mapping = self._load_or_empty(
-                self._mapping_path,
-            )
-            self._progress = self._load_or_empty(
-                self._progress_path,
-            )
+            self._key_mapping = self._load_state(self._mapping_path)
+            self._progress = self._load_state(self._progress_path)
             self._user_cache = self._load_or_empty(
                 self._user_cache_path,
             )
+        # The same items as sets: a second run looks up every single one.
+        self._done = {
+            phase: set(items)
+            for phase, items in self._progress.get("items", {}).items()
+        }
 
     # ------------------------------------------------------------------
     # Key mapping (original issue key -> cloud issue key)
@@ -56,6 +61,13 @@ class ProgressTracker:
     def key_mapping(self) -> dict[str, str]:
         """Current original -> cloud key mapping."""
         return self._key_mapping
+
+    @property
+    def target_project(self) -> str | None:
+        """Project that the issues created so far are in, if there are any."""
+        for cloud_key in self._key_mapping.values():
+            return cloud_key.rsplit("-", 1)[0]
+        return None
 
     def map_key(self, orig_key: str, cloud_key: str) -> None:
         """Record a key mapping and persist immediately."""
@@ -69,40 +81,28 @@ class ProgressTracker:
 
     def is_issue_created(self, orig_key: str) -> bool:
         """Check if an issue was already created in Cloud."""
-        return orig_key in self._key_mapping
-
-    # ------------------------------------------------------------------
-    # Phase tracking
-    # ------------------------------------------------------------------
-
-    def mark_phase_complete(self, phase: str) -> None:
-        """Mark a restore phase as fully complete."""
-        phases = self._progress.setdefault("completed_phases", [])
-        if phase not in phases:
-            phases.append(phase)
-            self._save_progress()
-        logger.info("Phase '%s' marked complete", phase)
-
-    def is_phase_complete(self, phase: str) -> bool:
-        """Check if a phase was already completed."""
-        return phase in self._progress.get("completed_phases", [])
+        return bool(self._key_mapping.get(orig_key))
 
     # ------------------------------------------------------------------
     # Per-item tracking within a phase
+    #
+    # Only items are recorded, never "this phase is complete": versions
+    # before 1.5.2 did that, and then skipped the comments and files of an
+    # issue that could only be created by a later run.
     # ------------------------------------------------------------------
 
     def mark_item_done(self, phase: str, item_id: str) -> None:
         """Mark a specific item within a phase as done."""
+        if self.is_item_done(phase, item_id):
+            return
+        self._done.setdefault(phase, set()).add(item_id)
         items = self._progress.setdefault("items", {})
-        phase_items = items.setdefault(phase, [])
-        if item_id not in phase_items:
-            phase_items.append(item_id)
-            self._save_progress()
+        items.setdefault(phase, []).append(item_id)
+        self._save_progress()
 
     def is_item_done(self, phase: str, item_id: str) -> bool:
         """Check if a specific item was already processed."""
-        items = self._progress.get("items", {})
-        return item_id in items.get(phase, [])
+        return item_id in self._done.get(phase, ())
 
     # ------------------------------------------------------------------
     # User cache (email -> accountId)
@@ -138,6 +138,25 @@ class ProgressTracker:
         """Persist progress state to disk."""
         if not self._dry_run:
             save_json(self._progress, self._progress_path)
+
+    @staticmethod
+    def _load_state(path: str) -> dict:
+        """Load a state file, or return an empty dict if there is none yet.
+
+        A damaged file stops the restore: starting over without it would
+        create every issue and comment a second time.
+        """
+        if not os.path.exists(path):
+            return {}
+        try:
+            return load_json(path)
+        except ValueError as exc:
+            raise RestoreError(
+                f"{path} is damaged ({exc}). It records what was already "
+                "restored, so going on without it would create everything a "
+                "second time. Put back an intact copy of the file. Delete it "
+                "only to start over in an empty project."
+            ) from exc
 
     @staticmethod
     def _load_or_empty(path: str) -> dict:

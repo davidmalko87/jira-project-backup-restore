@@ -16,7 +16,7 @@ from jira_tool.backup import BackupManager, validate_backup
 from jira_tool.config import load_config
 from jira_tool.export import export_backup_to_csv
 from jira_tool.menu import run_menu
-from jira_tool.progress import ProgressTracker
+from jira_tool.progress import ProgressTracker, RestoreError
 from jira_tool.restore import RestoreManager
 from jira_tool.utils import setup_logging
 
@@ -105,12 +105,18 @@ def main() -> None:
         ok = (
             not result["missing"]
             and not result["checksum_failed"]
+            and not result["cut_issues"]
             and result["complete_flag"] is not False
         )
         if result["missing"]:
             print(f"MISSING files: {len(result['missing'])}")
         if result["checksum_failed"]:
             print(f"CHECKSUM mismatches: {len(result['checksum_failed'])}")
+        if result["cut_issues"]:
+            print(
+                f"CUT SHORT: {result['cut_issues']} issue(s) hold only part of "
+                "their comments or history — make a new backup"
+            )
         print("Result: " + ("OK — intact and complete" if ok else "PROBLEMS FOUND"))
         sys.exit(0 if ok else 2)
 
@@ -161,13 +167,6 @@ def main() -> None:
             print("[!] --target is required with --restore")
             sys.exit(1)
 
-        session = build_session(config)
-        client = JiraClient(session, config.jira_url, config)
-        progress = ProgressTracker(
-            args.restore, dry_run=args.dry_run,
-        )
-        manager = RestoreManager(client, config, progress)
-
         phases = None
         if args.with_statuses:
             phases = {
@@ -175,13 +174,23 @@ def main() -> None:
                 "worklogs": True, "attachments": True, "statuses": True,
             }
 
-        manager.restore_project(
-            args.restore,
-            args.target.upper(),
-            dry_run=args.dry_run,
-            phases=phases,
-        )
-        return
+        session = build_session(config)
+        client = JiraClient(session, config.jira_url, config)
+        try:
+            progress = ProgressTracker(
+                args.restore, dry_run=args.dry_run,
+            )
+            manager = RestoreManager(client, config, progress)
+            restored = manager.restore_project(
+                args.restore,
+                args.target.upper(),
+                dry_run=args.dry_run,
+                phases=phases,
+            )
+        except RestoreError as exc:
+            print(f"[!] {exc}")
+            sys.exit(1)
+        sys.exit(0 if restored else 2)
 
     # Interactive mode
     run_menu(config)

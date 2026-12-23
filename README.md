@@ -32,7 +32,7 @@ Jira Cloud has no built-in per-project backup/restore. The only native option wa
 | **Auto-cleanup** | Before a backup, that project's `<KEY>_*` folders without a `manifest.json` are deleted. A multi-project run deletes **every** folder in `BACKUP_ROOT` that has no `manifest.json`, not only backup folders — keep `BACKUP_ROOT` for backups only |
 | **Resumable restore** | Safely re-run an interrupted restore — already-processed items are skipped. An interrupted backup is not resumed: the next run deletes it and starts over |
 | **Memory efficient** | Issues stream directly to disk during backup — CLI `--backup` handles 18 000+ issues on a 1 GB host without OOM. Restore, CSV export, and the menu's backup summaries and **Inspect backup details** load the whole `issues.json` into memory |
-| **Verified backups** | Detects silent truncation (count check), records SHA-256 checksums, and validates on demand |
+| **Verified backups** | Detects silent truncation (issue and attachment counts, comments and history that Jira's search cut short), records SHA-256 checksums, and validates on demand |
 | **Dry-run mode** | Preview restore actions without writing anything to Jira — read-only lookups (user search, existing attachments) still call the API |
 | **Rate-limit aware** | Exponential backoff with `429 / Retry-After` detection |
 | **CSV export** | Export backup data to CSV files for reporting, auditing, and sharing |
@@ -109,7 +109,7 @@ From a clone, use `python main.py` in place of `jira-backup` — the flags are i
 
 ```
 ==================================================
-  Jira Backup & Restore Tool v1.5.1
+  Jira Backup & Restore Tool v1.5.2
 ==================================================
   Instance : https://your-domain.atlassian.net
   Auth     : API Token
@@ -150,6 +150,8 @@ jira-backup --restore backups/PROJ_20260322_143000 --target NEWPROJ --dry-run   
 jira-backup --restore backups/PROJ_20260322_143000 --target NEWPROJ --with-statuses   # also run phase 6
 ```
 
+Exit code 0 = everything was restored, 1 = the restore could not start (no backup in that folder, a damaged state file, or a folder that was already restored into another project), 2 = something is missing. The last lines of the output say how much and the lines above say why. Run the same command again to retry: finished items are skipped.
+
 **CLI — export to CSV:**
 
 ```bash
@@ -179,7 +181,7 @@ jira-backup --validate backups/PROJ_20260322_143000
 | `boards.json` | Agile board list |
 | `board_<id>_config.json` | Board columns and swimlanes |
 | `board_<id>_sprints.json` | Sprint history |
-| `manifest.json` | File index, SHA-256 checksums, completeness counts, and a `complete` flag |
+| `manifest.json` | File index, SHA-256 checksums, completeness counts, issues that could not be read in full (`not_read`), and a `complete` flag |
 
 ---
 
@@ -191,16 +193,16 @@ Each phase is resumable via `restore_progress.json`. Phases can be picked indivi
 |---|---|---|
 | 1 | Create issues — epics first, then regular, then subtasks | `POST /rest/api/3/issue` |
 | 2 | Restore issue links (outward only, no duplicates) | `POST /rest/api/3/issueLink` |
-| 3 | Add comments — original author and date prepended as text | `POST /rest/api/3/issue/{key}/comment` |
-| 4 | Add worklogs — original author prepended as text | `POST /rest/api/3/issue/{key}/worklog` |
-| 5 | Upload attachments — skips duplicates by filename | `POST /rest/api/3/issue/{key}/attachments` |
+| 3 | Add comments — original author and date prepended as text, role/group restrictions and internal notes kept | `POST /rest/api/3/issue/{key}/comment` |
+| 4 | Add worklogs — original author prepended as text, role/group restrictions kept | `POST /rest/api/3/issue/{key}/worklog` |
+| 5 | Upload attachments — skips files that are already there (same name and size) | `POST /rest/api/3/issue/{key}/attachments` |
 | 6 | **Restore statuses** (opt-in, best-effort) — single workflow transition to the original status | `POST /rest/api/3/issue/{key}/transitions` |
 
 Phases 1–5 run by default. Phase 6 is **opt-in** (it fires workflow rules and notifications): enable it with `--with-statuses` on the CLI, or by entering `1,2,3,4,5,6` in the interactive phase prompt (entering `6` alone runs only phase 6).
 
-Restore state is saved inside the backup directory: `key_mapping.json` (old→new issue keys), `restore_progress.json`, and `user_cache.json`.
+Restore state is saved inside the backup directory: `key_mapping.json` (old→new issue keys), `restore_progress.json`, and `user_cache.json`. It belongs to one target project. To restore the same backup into another one, move `key_mapping.json` and `restore_progress.json` out of the folder first.
 
-**What a restore recreates:** the target project must already exist. Each new issue gets its summary, issue type, description, labels, priority, reporter/assignee (when the email exists in the target), components and fix versions (matched by name, so they must already exist in the target project), and — for sub-tasks only — its parent. Custom fields, due dates, sprint membership, the parent epic of stories/tasks/bugs, and boards and sprints (backup-only) are not restored as fields. Every new issue also gets a `--- Backup Metadata ---` comment that records its original key, status, people, dates, due date, sprint, and epic link as text. Links to issues outside the backup are skipped.
+**What a restore recreates:** the target project must already exist. Each new issue gets its summary, issue type, description, labels, priority, reporter/assignee (when the email exists in the target), components and fix versions (matched by name, so they must already exist in the target project), and — for sub-tasks only — its parent. Custom fields, due dates, sprint membership, the parent epic of stories/tasks/bugs, and boards and sprints (backup-only) are not restored as fields. Every new issue also gets a `--- Backup Metadata ---` comment that records its original key, status, people, dates, due date, sprint, and epic link as text. Links to issues outside the backup are skipped. Issue security levels are not restored either: a warning says how many issues had one before the first issue is created, and the metadata comment names the level. Characters that Windows doesn't allow in a file name (`\ / : * ? " < > |`) come back as `_` in attachment names.
 
 ---
 
@@ -221,6 +223,7 @@ These are Jira Cloud REST API constraints — not tool limitations:
 | Comment author | Text attribution | `[Originally by Name on Date]` prepended; original ADF body preserved |
 | Worklog author | Text attribution | `[Originally logged by Name]` prepended; original ADF comment preserved |
 | Reporter / Assignee | Conditional | Restored only if the user's email exists in the target instance |
+| Pictures and files inside a text | Replaced by their name | Jira accepts the reference only on the original site; elsewhere the text says `[attached file: name.png]`, and the file itself is an attachment of the issue |
 | Issue status | Best-effort (opt-in) | Phase 6 restores it via a single workflow transition; statuses needing a multi-step path or a required-field screen stay at the project default |
 | Issue keys (e.g. `KEY-123`) | Reassigned | Cloud assigns new keys; old→new mapping is saved |
 
@@ -263,7 +266,7 @@ jira-project-backup-restore/
         ├── issues.json
         ├── attachments/
         ├── key_mapping.json       # Written by restore: old → new issue keys
-        ├── restore_progress.json  # Written by restore: completed phases/items
+        ├── restore_progress.json  # Written by restore: finished items
         ├── user_cache.json        # Written by restore: email → account ID lookups
         └── ...
 ```

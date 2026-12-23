@@ -1,9 +1,13 @@
 # tests/test_progress.py — Resumability and key-mapping tracker
 # Author: David Malko
 
-"""Offline tests for ProgressTracker: key mapping, phases, items, dry-run."""
+"""Offline tests for ProgressTracker: key mapping, items, dry-run, damage."""
 
-from jira_tool.progress import ProgressTracker
+import json
+
+import pytest
+
+from jira_tool.progress import ProgressTracker, RestoreError
 
 
 def test_key_mapping(tmp_path):
@@ -25,13 +29,6 @@ def test_key_mapping_persists(tmp_path):
     assert p2.get_cloud_key("OLD-1") == "NEW-1"
 
 
-def test_phase_completion(tmp_path):
-    p = ProgressTracker(str(tmp_path))
-    assert not p.is_phase_complete("issues")
-    p.mark_phase_complete("issues")
-    assert p.is_phase_complete("issues")
-
-
 def test_item_tracking(tmp_path):
     p = ProgressTracker(str(tmp_path))
     assert not p.is_item_done("links", "L1")
@@ -39,6 +36,29 @@ def test_item_tracking(tmp_path):
     assert p.is_item_done("links", "L1")
     # Different phase, same id is independent.
     assert not p.is_item_done("comments", "L1")
+
+
+def test_items_persist_once(tmp_path):
+    p1 = ProgressTracker(str(tmp_path))
+    p1.mark_item_done("links", "L1")
+    p1.mark_item_done("links", "L1")
+    p2 = ProgressTracker(str(tmp_path))
+    assert p2.is_item_done("links", "L1")
+    p2.mark_item_done("links", "L2")
+    saved = json.loads((tmp_path / "restore_progress.json").read_text())
+    assert saved["items"] == {"links": ["L1", "L2"]}
+
+
+@pytest.mark.parametrize("name", ["key_mapping.json", "restore_progress.json"])
+def test_damaged_state_is_not_silently_replaced(tmp_path, name):
+    (tmp_path / name).write_text('{"OLD-1": "NE')
+    with pytest.raises(RestoreError, match=name):
+        ProgressTracker(str(tmp_path))
+
+
+def test_damaged_user_cache_only_costs_new_lookups(tmp_path):
+    (tmp_path / "user_cache.json").write_text("{")
+    assert ProgressTracker(str(tmp_path)).get_cached_user("e@x.com") == (False, None)
 
 
 def test_user_cache(tmp_path):
@@ -59,7 +79,7 @@ def test_user_cache(tmp_path):
 def test_dry_run_does_not_persist(tmp_path):
     p = ProgressTracker(str(tmp_path), dry_run=True)
     p.map_key("OLD-1", "NEW-1")
-    p.mark_phase_complete("issues")
+    p.mark_item_done("links", "L1")
 
     # Nothing should have been written to disk in dry-run mode.
     assert not (tmp_path / "key_mapping.json").exists()

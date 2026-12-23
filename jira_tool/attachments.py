@@ -12,12 +12,42 @@ Supports two issue resolution strategies:
 
 import logging
 import os
+from collections import Counter
 
 from jira_tool.api_client import JiraApiError, JiraClient
 from jira_tool.config import JiraConfig
 from jira_tool.progress import ProgressTracker
 
 logger = logging.getLogger("jira_tool")
+
+
+def attached_files(
+    client: JiraClient, cloud_key: str,
+) -> Counter[tuple[str, int]]:
+    """Count the files on a Cloud issue by name and size.
+
+    An issue can hold several files with one name (pasted screenshots are
+    often all called image.png), so a name alone doesn't identify a file.
+    """
+    try:
+        data = client.get(
+            f"/rest/api/3/issue/{cloud_key}",
+            params={"fields": "attachment"},
+        )
+    except JiraApiError:
+        return Counter()
+    return Counter(
+        (a.get("filename", ""), a.get("size", -1))
+        for a in (data.get("fields") or {}).get("attachment") or []
+    )
+
+
+def backup_file(path: str) -> tuple[str, int]:
+    """Return the name and size of a backed-up file, as Jira knows them.
+
+    The backup puts the attachment id and "_" before the name.
+    """
+    return os.path.basename(path).split("_", 1)[-1], os.path.getsize(path)
 
 
 class AttachmentUploader:
@@ -101,27 +131,23 @@ class AttachmentUploader:
             logger.info("  -> Cloud issue: %s", cloud_key)
 
             # Fetch existing attachments for dedup
-            existing: set[str] = set()
+            existing: Counter[tuple[str, int]] = Counter()
             if skip_existing:
-                existing = self._get_existing_filenames(cloud_key)
+                existing = attached_files(self.client, cloud_key)
                 logger.info(
-                    "  Existing attachments: %d", len(existing),
+                    "  Existing attachments: %d", existing.total(),
                 )
 
             for fname in files:
                 file_path = os.path.join(issue_dir, fname)
+                name_and_size = backup_file(file_path)
+                clean_name = name_and_size[0]
 
-                # Strip "id_" prefix from backup filenames
-                clean_name = (
-                    fname.split("_", 1)[-1]
-                    if "_" in fname
-                    else fname
-                )
-
-                if clean_name in existing:
+                if existing[name_and_size] > 0:
                     logger.debug(
                         "    Skip (exists): %s", clean_name,
                     )
+                    existing[name_and_size] -= 1
                     total_skip += 1
                     continue
 
@@ -184,24 +210,3 @@ class AttachmentUploader:
                 "  JQL search failed for %s: %s", orig_key, exc,
             )
             return None
-
-    def _get_existing_filenames(
-        self, cloud_key: str,
-    ) -> set[str]:
-        """Fetch filenames already attached to a Cloud issue."""
-        try:
-            data = self.client.get(
-                f"/rest/api/3/issue/{cloud_key}",
-                params={"fields": "attachment"},
-            )
-            attachments = (
-                (data.get("fields") or {})
-                .get("attachment") or []
-            )
-            return {
-                a.get("filename", "")
-                for a in attachments
-                if a.get("filename")
-            }
-        except JiraApiError:
-            return set()

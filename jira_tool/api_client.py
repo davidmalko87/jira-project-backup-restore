@@ -265,15 +265,18 @@ class JiraClient:
 
             total = data.get("total")
             is_last = data.get("isLast", None)
+            # The server may use a smaller page than asked for; stepping by
+            # the requested size would then skip items.
+            step = data.get("maxResults") or size
 
             if is_last is True:
                 break
-            if total is not None and start + size >= total:
+            if total is not None and start + step >= total:
                 break
             if not items:
                 break
 
-            start += size
+            start += step
 
         return all_items
 
