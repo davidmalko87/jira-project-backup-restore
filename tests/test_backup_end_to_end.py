@@ -151,3 +151,26 @@ def test_paging_follows_the_page_size_the_server_really_used(
     monkeypatch.setitem(PAGE_CAPS, "/comment", 30)
     found = client.paginate(f"/rest/api/3/issue/{key}/comment", result_key="comments")
     assert [c["body"] for c in found] == [f"comment {n}" for n in range(95)]
+
+
+@pytest.mark.parametrize("count", [3, SEARCH_MAX_COMMENTS + 5])
+def test_comments_are_also_saved_as_html(jira: FakeJira, backup: Callable, count: int) -> None:
+    key = _busy_issue(jira, comments=count)
+    [issue] = _load(backup(), "issues.json")
+    original = jira.issues[key]["comments"]
+    assert [c["body"] for c in issue["fields"]["comment"]["comments"]] == [
+        c["body"] for c in original
+    ]
+    assert [c["body"] for c in issue["renderedFields"]["comment"]["comments"]] == [
+        jira.html(c["body"]) for c in original
+    ]
+    assert "renderedBody" not in json.dumps(issue)
+
+
+def test_html_can_be_left_out(jira: FakeJira, backup: Callable, config: JiraConfig) -> None:
+    config.include_rendered_html = False
+    _busy_issue(jira, comments=SEARCH_MAX_COMMENTS + 5, histories=1)
+    [issue] = _load(backup(), "issues.json")
+    assert "renderedFields" not in issue
+    assert len(issue["fields"]["comment"]["comments"]) == SEARCH_MAX_COMMENTS + 5
+    assert issue["changelog"]["histories"]

@@ -345,7 +345,12 @@ class FakeJira:
             "total": len(rows if self.honest_total else shown),
         }
 
-    def _full(self, issue: dict, comments: int, histories: int) -> dict:
+    @staticmethod
+    def html(body: Any) -> str:
+        """Render a rich-text body the way `renderedFields` shows it."""
+        return f"<p>{json.dumps(body, ensure_ascii=False)}</p>"
+
+    def _full(self, issue: dict, comments: int, histories: int, expand: str = "changelog") -> dict:
         """Render an issue with its nested lists cut to the given sizes."""
         key = issue["key"]
         links = [
@@ -355,14 +360,22 @@ class FakeJira:
             {"type": {"name": t}, "inwardIssue": {"key": a}}
             for t, a, b in self.links if b == key
         ]
-        return {
+        view: dict = {
             "id": issue["id"], "key": key,
             "fields": {
                 **issue["fields"], "issuelinks": links,
                 "comment": self._cut(issue["comments"], "comments", comments),
             },
-            "changelog": self._cut(issue["histories"], "histories", histories),
         }
+        if "changelog" in expand:
+            view["changelog"] = self._cut(issue["histories"], "histories", histories)
+        if "renderedFields" in expand:
+            rendered = [{**c, "body": self.html(c["body"])} for c in issue["comments"]]
+            view["renderedFields"] = {
+                "description": self.html(issue["fields"].get("description")),
+                "comment": self._cut(rendered, "comments", comments),
+            }
+        return view
 
     def _search(self, body: dict) -> dict:
         found = self._jql(body["jql"])
@@ -370,7 +383,9 @@ class FakeJira:
         end = start + body["maxResults"]
         page: dict = {
             "issues": [
-                self._full(i, SEARCH_MAX_COMMENTS, SEARCH_MAX_HISTORIES)
+                self._full(
+                    i, SEARCH_MAX_COMMENTS, SEARCH_MAX_HISTORIES, body.get("expand", ""),
+                )
                 for i in found[start:end]
             ],
         }
@@ -394,6 +409,8 @@ class FakeJira:
         cap = PAGE_CAPS[part]
         start = int(query.get("startAt", ["0"])[0])
         size = min(int(query.get("maxResults", [cap])[0]), cap)
+        if "renderedBody" in query.get("expand", []):
+            rows = [{**c, "renderedBody": self.html(c["body"])} for c in rows]
         return {
             name: rows[start:start + size], "startAt": start,
             "maxResults": size, "total": len(rows),

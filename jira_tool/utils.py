@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Any
 
@@ -52,9 +53,48 @@ def setup_logging(log_dir: str = ".", name: str = "jira_tool") -> logging.Logger
     return logger
 
 
+_RESERVED_WINDOWS_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
 def sanitize_filename(name: str) -> str:
-    """Strip characters illegal in Windows/Linux filenames."""
-    return re.sub(r'[\\/:*?"<>|]', '_', name)
+    """Make an attachment filename safe as a literal Windows/Linux path
+    component.
+    """
+    # Control characters (tabs, newlines, ...) collapse to a single space
+    name = re.sub(r'[\x00-\x1f]+', ' ', name)
+    # Spaces are replaced outright rather than just trimmed from the end,
+    # since a trailing one (converted from a tab, or already there) would
+    # otherwise still be silently dropped by Windows instead of kept.
+    name = name.replace(" ", "_")
+    # Characters Windows forbids outright in any path component
+    name = re.sub(r'[\\/:*?"<>|]', '_', name)
+
+    # Trim a trailing dot before the extension, e.g. "file..txt" / "file.",
+    # which Windows also drops silently.
+    stem, dot, ext = name.rpartition(".")
+    if dot:
+        name = f"{stem.rstrip('.')}{dot}{ext}"
+    name = name.rstrip(".")
+
+    if not name:
+        name = "_"
+
+    # Linux allows 255 bytes per name, which is about 125 Cyrillic letters, and
+    # Windows by default 260 characters for the whole path.
+    stem, ext = os.path.splitext(name)
+    if len(ext) > 10:  # a dot in the middle of a sentence, not an extension
+        stem, ext = name, ""
+    name = stem.encode(errors="ignore")[:100].decode(errors="ignore") + ext
+
+    # Reserved device names are illegal regardless of extension or case
+    if name.split(".")[0].upper() in _RESERVED_WINDOWS_NAMES:
+        name = f"_{name}"
+
+    return name
 
 
 def load_json(path: str) -> Any:
@@ -112,3 +152,37 @@ def _replace_file(src: str, dst: str, attempts: int = 20) -> None:
 def utc_now_iso() -> str:
     """Return current UTC time as ISO 8601 string."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def iter_issues(backup_dir: str) -> Iterator[dict]:
+    """Yield the issues of a backup one at a time.
+
+    issues.json can be larger than memory, but it has one issue per line.
+    (Versions before 1.3.1 wrote it differently; for their backups nothing is
+    yielded.)
+    """
+    path = os.path.join(backup_dir, "issues.json")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.startswith("{"):
+                continue
+            try:
+                yield json.loads(line.rstrip().rstrip(","))
+            except ValueError:
+                continue
+
+
+def attachment_names(backup_dir: str) -> dict[str, str]:
+    """Map the ids of a backup's attachments to their names in Jira.
+
+    The name on disk is not enough to restore a file: `sanitize_filename` may
+    have changed it. The id in front of it leads to the real one.
+    """
+    return {
+        str(att.get("id")): att["filename"]
+        for issue in iter_issues(backup_dir)
+        for att in (issue.get("fields") or {}).get("attachment") or []
+        if att.get("filename")
+    }

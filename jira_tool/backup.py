@@ -20,6 +20,7 @@ from jira_tool import __version__
 from jira_tool.api_client import JiraApiError, JiraClient
 from jira_tool.config import JiraConfig
 from jira_tool.utils import (
+    iter_issues,
     load_json,
     save_json,
     sanitize_filename,
@@ -80,29 +81,14 @@ def count_cut_issues(backup_dir: str) -> int:
 
     Versions before 1.5.2 saved the lists as search returned them, which is
     the first 20 comments and 40 history entries, and called it complete.
-    issues.json has one issue per line and can be larger than memory, so it
-    is read line by line. (Versions before 1.3.1 wrote it differently; their
-    backups are not checked.)
     """
-    cut = 0
-    try:
-        with open(
-            os.path.join(backup_dir, "issues.json"), encoding="utf-8",
-        ) as f:
-            for line in f:
-                if not line.startswith("{"):
-                    continue
-                try:
-                    issue = json.loads(line.rstrip().rstrip(","))
-                except ValueError:
-                    continue
-                cut += any(
-                    len(block.get(name) or []) < (block.get("total") or 0)
-                    for block, name in _shortened_lists(issue)
-                )
-    except OSError:
-        return 0
-    return cut
+    return sum(
+        any(
+            len(block.get(name) or []) < (block.get("total") or 0)
+            for block, name in _shortened_lists(issue)
+        )
+        for issue in iter_issues(backup_dir)
+    )
 
 
 def _shortened_lists(issue: dict) -> list[tuple[dict, str]]:
@@ -409,8 +395,13 @@ class BackupManager:
             "fields": ["*all"],
             "maxResults": self.config.page_size,
         }
+        expand: list[str] = []
+        if self.config.include_rendered_html:
+            expand.append("renderedFields")
         if self.config.include_changelog:
-            search_body["expand"] = "changelog"
+            expand.append("changelog")
+        if expand:
+            search_body["expand"] = ",".join(expand)
 
         issues_path = os.path.join(out_dir, "issues.json")
         lite_issues: list[dict] = []
@@ -434,6 +425,7 @@ class BackupManager:
 
                 for issue in batch:
                     self._fetch_cut_lists(issue)
+                    self._annotate_attachment_local_filenames(issue)
                     if not is_first:
                         f.write(",\n")
                     json.dump(issue, f, ensure_ascii=False)
@@ -492,24 +484,51 @@ class BackupManager:
                 and have not in SEARCH_LIST_LIMITS
             ):
                 continue
-            part, result_key = (
-                ("comment", "comments") if name == "comments"
-                else ("changelog", "values")
-            )
+            is_comments = name == "comments"
+            with_html = is_comments and self.config.include_rendered_html
             try:
-                block[name] = self.client.paginate(
-                    f"/rest/api/3/issue/{issue['key']}/{part}",
-                    result_key=result_key,
+                full = self.client.paginate(
+                    f"/rest/api/3/issue/{issue['key']}/"
+                    f"{'comment' if is_comments else 'changelog'}",
+                    params={"expand": "renderedBody"} if with_html else None,
+                    result_key="comments" if is_comments else "values",
                 )
             except JiraApiError as exc:
                 self._record_gap(issue["key"], name, exc)
                 continue
-            block["maxResults"] = block["total"] = len(block[name])
+            if with_html:
+                # Search puts the HTML into a second list, so do the same here.
+                rendered = []
+                for comment in full:
+                    html = comment.pop("renderedBody", "")
+                    rendered.append({**comment, "body": html})
+                issue.setdefault("renderedFields", {})["comment"] = {
+                    "startAt": 0, "maxResults": len(full), "total": len(full),
+                    "comments": rendered,
+                }
+            block[name] = full
+            block["maxResults"] = block["total"] = len(full)
 
     def _record_gap(self, key: str, what: str, exc: JiraApiError) -> None:
         """Note data that could not be read, so the manifest can say so."""
         logger.warning("    Could not read the %s of %s: %s", what, key, exc)
         self._verification.setdefault("not_read", []).append(f"{key} {what}")
+
+    @staticmethod
+    def _annotate_attachment_local_filenames(issue: dict) -> None:
+        """Record the exact filename each attachment will be saved under.
+
+        Restore needs to re-upload attachments under their original Jira
+        filename, but the file on disk is sanitized for Windows and
+        prefixed with the attachment id — that transform isn't reliably
+        reversible (sanitization can be lossy), so the mapping is written
+        once, here, rather than guessed later from the sanitized name.
+        """
+        attachments = (issue.get("fields") or {}).get("attachment") or []
+        for att in attachments:
+            att_id = att.get("id", "")
+            filename = att.get("filename", "unknown")
+            att["local_filename"] = f"{att_id}_{sanitize_filename(filename)}"
 
     def _backup_worklogs(
         self, issues: list[dict], out_dir: str,
@@ -579,7 +598,9 @@ class BackupManager:
                 if not url:
                     continue
 
-                safe_name = f"{att_id}_{sanitize_filename(filename)}"
+                safe_name = att.get("local_filename") or (
+                    f"{att_id}_{sanitize_filename(filename)}"
+                )
                 dest = os.path.join(issue_dir, safe_name)
 
                 # Skip already-downloaded files (resumability)

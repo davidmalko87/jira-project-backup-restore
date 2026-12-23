@@ -554,6 +554,7 @@ def _menu_show_config(config: JiraConfig) -> None:
     print(f"    Attachments    : {'Enabled' if config.include_attachments else 'Disabled'}")
     print(f"    Changelog      : {'Enabled' if config.include_changelog else 'Disabled'}")
     print(f"    Worklogs       : {'Enabled' if config.include_worklogs else 'Disabled'}")
+    print(f"    Rendered HTML  : {'Enabled' if config.include_rendered_html else 'Disabled'}")
 
     if config.legacy_key_jql_template:
         print("\n  Legacy")

@@ -109,7 +109,7 @@ From a clone, use `python main.py` in place of `jira-backup` — the flags are i
 
 ```
 ==================================================
-  Jira Backup & Restore Tool v1.5.2
+  Jira Backup & Restore Tool v1.6.0
 ==================================================
   Instance : https://your-domain.atlassian.net
   Auth     : API Token
@@ -175,9 +175,9 @@ jira-backup --validate backups/PROJ_20260322_143000
 | `components.json` | All project components |
 | `versions.json` | All fix versions |
 | `roles.json` | Project role names and their API URLs (no member lists) |
-| `issues.json` | All issues — every field, changelog history |
+| `issues.json` | All issues — every field, changelog history. Each attachment entry also carries `local_filename`, the exact (sanitized) name it was saved under in `attachments/<KEY>/` |
 | `worklogs/worklogs.json` | Time tracking entries per issue |
-| `attachments/<KEY>/` | Binary attachment files, streamed to disk |
+| `attachments/<KEY>/` | Binary attachment files, streamed to disk, named `<id>_<sanitized filename>` |
 | `boards.json` | Agile board list |
 | `board_<id>_config.json` | Board columns and swimlanes |
 | `board_<id>_sprints.json` | Sprint history |
@@ -293,6 +293,7 @@ All settings live in `.env` (see [Configure](#2-configure)). Variables already e
 | `INCLUDE_ATTACHMENTS` | No | `true` | Download attachment binary files |
 | `INCLUDE_CHANGELOG` | No | `true` | Include field change history in issues |
 | `INCLUDE_WORKLOGS` | No | `true` | Include time tracking entries |
+| `INCLUDE_RENDERED_HTML` | No | `true` | Fetch an HTML rendering of description/comment bodies into each issue's `renderedFields` (the raw ADF stays in `fields` for restore) |
 | `LEGACY_KEY_JQL_TEMPLATE` | No | — | Fallback JQL for **Upload attachments only** (menu option 5), used when `key_mapping.json` has no entry for an issue. Placeholders: `{orig_key}`, `{project_key}` — e.g. `project = {project_key} AND "Original Key" = "{orig_key}"` |
 
 > \* Either `JIRA_EMAIL` + `JIRA_API_TOKEN` **or** `JIRA_COOKIE_HEADER` is required.

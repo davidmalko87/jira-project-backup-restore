@@ -5,6 +5,7 @@
 that are already on the issue.
 """
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -64,3 +65,29 @@ def test_dry_run_uploads_nothing(
     Path(folder, "key_mapping.json").write_text(f'{{"SRC-1": "{target}"}}')
     AttachmentUploader(client, config).upload_from_backup(folder, "DST", dry_run=True)
     assert _files(jira, target) == []
+
+
+@pytest.mark.parametrize("name", ["tab\there.txt", "What?.txt", "Звіт " * 50 + ".docx"])
+@pytest.mark.parametrize("on_disk", [None, "{id}_as an older version saved it"])
+def test_file_gets_its_real_name_back(
+    jira: FakeJira, client: JiraClient, config: JiraConfig, backup: Callable, restore: Callable,
+    name: str, on_disk: str | None,
+) -> None:
+    """Not every disk can store every name, so a backup may hold another one."""
+    key = jira.add_issue("SRC", "Task", "One")
+    attachment = jira.add_attachment(key, name, b"data")
+    folder = backup()
+    if on_disk:
+        [file] = Path(folder, "attachments", key).iterdir()
+        file.rename(file.with_name(on_disk.format(id=attachment["id"])))
+
+    restore(folder)
+    [new_key] = json.loads(Path(folder, "key_mapping.json").read_text()).values()
+    [restored] = jira.issues[new_key]["fields"]["attachment"]
+    assert (restored["filename"], jira.files[restored["id"]]) == (name, b"data")
+
+    target = jira.add_issue("DST", "Task", "Only the files")
+    Path(folder, "key_mapping.json").write_text(json.dumps({key: target}))
+    AttachmentUploader(client, config).upload_from_backup(folder, "DST")
+    [uploaded] = jira.issues[target]["fields"]["attachment"]
+    assert uploaded["filename"] == name

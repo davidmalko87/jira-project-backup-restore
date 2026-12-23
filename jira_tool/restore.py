@@ -35,7 +35,7 @@ from jira_tool.api_client import JiraApiError, JiraClient
 from jira_tool.attachments import attached_files, backup_file
 from jira_tool.config import JiraConfig
 from jira_tool.progress import ProgressTracker, RestoreError
-from jira_tool.utils import load_json
+from jira_tool.utils import attachment_names, load_json
 
 logger = logging.getLogger("jira_tool")
 
@@ -1105,6 +1105,7 @@ class RestoreManager:
             logger.warning("  attachments/ dir not found — skipping.")
             return
 
+        names = attachment_names(backup_dir)
         ok = fail = skip = waiting = 0
 
         for orig_key in sorted(os.listdir(att_base)):
@@ -1142,14 +1143,14 @@ class RestoreManager:
             # before a crash, or by hand. Each such file stands for one of ours.
             unrecorded = attached_files(self.client, cloud_key)
             unrecorded.subtract(
-                backup_file(os.path.join(issue_dir, f)) for f in recorded
+                backup_file(os.path.join(issue_dir, f), names) for f in recorded
             )
 
             for fname in files:
                 if fname in recorded:
                     continue
                 file_path = os.path.join(issue_dir, fname)
-                name_and_size = backup_file(file_path)
+                name_and_size = backup_file(file_path, names)
                 clean_name = name_and_size[0]
                 att_id = f"{orig_key}_{fname}"
 

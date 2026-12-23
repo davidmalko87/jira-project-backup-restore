@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ---
 
+## [1.6.0] - 2026-12-23
+
+HTML text and safe file names, contributed by WhiskeyMcFumble (#36).
+
+### Added
+- **Descriptions and comments are also saved as HTML** (#34), under `renderedFields` of each issue in `issues.json`.
+  Jira's own format (ADF) stays in `fields`, because the restore needs it. `INCLUDE_RENDERED_HTML=false` leaves the
+  HTML out.
+- `issues.json` says for each attachment which file on disk it is (`local_filename`).
+
+### Fixed
+- **Files whose names a disk refuses were missing from the backup** (#35): names with a tab on Windows, and very long
+  names everywhere. The name on disk is now cleaned up and cut.
+- **A restored file kept the cleaned-up name.** It gets its original name back, also from backups that earlier versions
+  made.
+
+---
+
 ## [1.5.2] - 2026-12-23
 
 The backup and the restore now run in the test suite against a fake Jira, end to end. That turned up the bugs below.

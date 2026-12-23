@@ -17,6 +17,7 @@ from collections import Counter
 from jira_tool.api_client import JiraApiError, JiraClient
 from jira_tool.config import JiraConfig
 from jira_tool.progress import ProgressTracker
+from jira_tool.utils import attachment_names
 
 logger = logging.getLogger("jira_tool")
 
@@ -42,12 +43,17 @@ def attached_files(
     )
 
 
-def backup_file(path: str) -> tuple[str, int]:
+def backup_file(path: str, names: dict[str, str]) -> tuple[str, int]:
     """Return the name and size of a backed-up file, as Jira knows them.
 
-    The backup puts the attachment id and "_" before the name.
+    Args:
+        path: The file; its name is the attachment id, "_" and a name that
+            may have been changed to suit the disk.
+        names: Real names by attachment id, see `attachment_names`.
     """
-    return os.path.basename(path).split("_", 1)[-1], os.path.getsize(path)
+    att_id, *rest = os.path.basename(path).split("_", 1)
+    name = names.get(att_id) or (rest[0] if rest else att_id)
+    return name, os.path.getsize(path)
 
 
 class AttachmentUploader:
@@ -89,6 +95,7 @@ class AttachmentUploader:
         # Try to load key mapping from prior restore
         progress = ProgressTracker(backup_dir)
         key_mapping = progress.key_mapping
+        names = attachment_names(backup_dir)
 
         orig_keys = sorted(
             d for d in os.listdir(att_dir)
@@ -140,7 +147,7 @@ class AttachmentUploader:
 
             for fname in files:
                 file_path = os.path.join(issue_dir, fname)
-                name_and_size = backup_file(file_path)
+                name_and_size = backup_file(file_path, names)
                 clean_name = name_and_size[0]
 
                 if existing[name_and_size] > 0:
