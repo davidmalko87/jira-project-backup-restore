@@ -105,5 +105,5 @@ body:
     id: logs
     attributes:
       label: Relevant log output
-      description: Paste the relevant section from the log file `<BACKUP_ROOT>/jira_tool_*.log` (by default `./backups/` in the folder you ran the tool from)
+      description: Paste the relevant section from the log file `<BACKUP_ROOT>/jira_tool_*.log` (by default `./backups/<site>/` in the folder you ran the tool from). This issue is public, so remove e-mail addresses, cookies and links from it first
       render: text

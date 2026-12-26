@@ -6,21 +6,129 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ---
 
-## [1.6.0] - 2026-12-23
+## [1.6.0] - 2026-12-26
 
-HTML text and safe file names, contributed by WhiskeyMcFumble (#36).
+HTML text and safe file names, contributed by WhiskeyMcFumble (#36), and a backup that can be trusted when nobody is
+watching: it has exit codes, checks what it downloads, and never touches a folder that something else may need. The
+restore creates nothing twice and never writes into the wrong project.
+
+**Please check after the upgrade:** `--backup` in a cron job or script now ends with an error code if a backup failed or
+is incomplete, and options that don't go together are refused. If you never set `BACKUP_ROOT`, new backups and logs go
+to `./backups/<site>`. And run `--validate` on the backups you keep: it now finds attachments that earlier versions
+saved only in part.
 
 ### Added
 - **Descriptions and comments are also saved as HTML** (#34), under `renderedFields` of each issue in `issues.json`.
   Jira's own format (ADF) stays in `fields`, because the restore needs it. `INCLUDE_RENDERED_HTML=false` leaves the
-  HTML out.
-- `issues.json` says for each attachment which file on disk it is (`local_filename`).
+  HTML out. Worklog comments are ADF only, Jira has no HTML for them.
+- `issues.json` says for each attachment what its file on disk is called (`local_filename`).
+- **`BACKUP_FOLDER_NAME`** (#31) sets the name of the backup folders. With `{KEY}` each project has one folder without
+  a date, and a new backup replaces the previous one; only a complete one replaces a complete one. If a restore was
+  started from the previous one, or the new one has much less in it, the previous one is kept as
+  `<name>.previous_<date>_<time>`. While a restore reads from it, the new backup waits.
+- The manifest records which data the settings included, and `--validate` says what a backup lacks and why.
+- The metadata comment of a restored issue names its labels and its parent, for example the epic of a story, with the
+  old and the new key. The last lines of a restore say how many issues Jira took only without one of their fields.
+
+### Changed
+- **Every Jira site has its own backup folder** (#30). `BACKUP_ROOT` can contain `{SITE}`, and the default is now
+  `./backups/{SITE}`. A value without it works as before. Backups of the same site in `./backups` stay where they are,
+  and the menu and `--skip-existing` still find them. The `manifest.json` in the folder of a site is only a note: earlier
+  versions delete every folder in `./backups` without such a file.
+- **`--backup` has exit codes:** 0 = every project has a complete backup or was skipped, 2 = at least one failed or is
+  incomplete, 1 = it could not start. It used to be 0 even then. A project that fails no longer stops the others and
+  no longer ends in a traceback.
+- **A backup is written into `<name>.partial`** and gets its name when it is done.
+- **Worklogs are found with one search** (#32) instead of a request for every issue. If that search can't be relied on,
+  every issue is asked as before. If time tracking is switched off in Jira, the backup is no longer incomplete for it.
+- **`--skip-existing` is stricter.** It accepts only a backup from the configured site whose JSON files are undamaged,
+  and only if it includes what the settings ask for: not one that was made without attachments, for example. Backups
+  from earlier versions count although they have no HTML. The output says so; run once without the option to get the
+  HTML.
+- **Mistakes in `.env` stop the program** with a message: a switch that is neither true nor false, a number that is
+  none, a `JIRA_URL` without `https://`, or a file that isn't saved as UTF-8. Blank settings have their default. Before,
+  `JIRA_VERIFY_SSL=on` or a blank `INCLUDE_ATTACHMENTS=` meant false without a word. An empty `--env` no longer means the
+  `.env` in the current folder.
+- **`--restore` ends with 2 if the backup itself lacks something**, and the last lines say what: attachments that could
+  not be downloaded or are damaged, or comments that earlier versions left out. It was 0 and `[OK]` before. The same
+  goes for a status that `--with-statuses` can't reach in one step.
+- **`--dry-run` shows what the next real run would do.** It goes by what earlier runs have done, refuses a wrong target
+  like the real run, and says at the end that nothing was written. It used to show every issue as new.
+- A target project that can't be opened ends `--restore` with 1 at once, instead of an error for every issue.
+- **Options that don't go together are refused** with exit code 2: two actions at once, or an option that the chosen
+  action would ignore. `--backup PROJ --dry-run` made a real backup.
+- **`--export-csv` ends with 1** if the folder is no backup or has a damaged file. It used to write an empty report and
+  say it was complete. It always writes all five files now, so nothing of another backup stays in a folder that is used
+  again. The columns Story Points and Epic Link are now filled on more sites: the ids of these fields are looked up by
+  name in the backup. The metadata comment of a restored issue uses the same ids.
+- **Messages are plain ASCII.** Redirected output on Windows was garbled, or ended the program. A script that looks for
+  `Done — Created` has to look for `Done - Created` now.
+- `requests` 2.33.1 or newer is required.
 
 ### Fixed
+- **A restore could create issues, comments, worklogs and attachments twice.** After a timeout or a `502`/`504` it sent
+  the request again, although Jira may have carried it out. It now looks into Jira first. What can't be cleared up
+  counts as not restored, and the next run begins with it. The same goes for a crash or Ctrl+C in the middle. If you
+  continue a restore that an earlier version began and that was cut off in the middle of a request, that one item can
+  still come twice, because the earlier version kept no record of it.
+- **A restore into another site did nothing and said OK, or wrote into unrelated issues**, if the folder had been
+  restored before, for example into a sandbox. The state in the folder now names the project and the site, and anything
+  else is refused with exit code 1. State from earlier versions is compared with the target first.
+- **After the restored issues had been deleted, the same command created nothing and said OK.** If none is left, it now
+  stops with exit code 1 and says how to start over. If some are gone, it names them and ends with 2.
+- **In a service project the metadata comment was a reply to the customer**, with the status, the priority and the
+  assignee in it. It is an internal note now.
+- **Issues lost their reporter and assignee** if the user search failed at that moment, or if the folder had been
+  restored into another site before. Such an issue now waits for the next run, and people are looked up again for
+  another site. If Jira refuses the search, the last lines say how many issues have no reporter or assignee.
+- **A metadata comment that could not be posted stayed missing.** It is now reported, and the next run adds it.
+- **A backup folder that can't be written** made every restore run create one more issue and end in a traceback. Now
+  nothing is created.
+- **A connection that was lost during the uploads** was tried again for every single file. The restore stops, and a file
+  that a proxy doesn't let through costs only itself. An upload that never got an answer kept the restore waiting for
+  ever. After ten minutes, or longer for a large file, it now looks whether the file has arrived.
+- **"Upload attachments only"** ignored the target project if the folder held the state of an earlier restore, and used
+  the old one. It also uploaded all files of an issue again if that issue could not be read. Its last line now counts the
+  files for which it found no issue, and a `LEGACY_KEY_JQL_TEMPLATE` with other placeholders than its own is refused with
+  a message instead of a traceback.
+- **Two restores from the same folder at once** created everything twice. The second one is refused, and so is "Upload
+  attachments only" during a restore.
+- **`yes` at "Dry run?" in the menu started the real restore**, because only `y` counted. All yes/no questions now take
+  `y`, `yes`, `n`, `no` and Enter, and ask again for anything else.
+- **The menu took `0` for the last backup in the list** and `-1` for the one before. Phases like `1-5` or `1 2 3` ran
+  nothing and said OK; now they work.
+- **Logins and private links ended up in output that others may see:** signed links to attachments in the log file, a
+  password in `JIRA_URL` in the log file and in every manifest, and the session cookie on the console if
+  `JIRA_COOKIE_HEADER` had a blank in front or a line break. If you had a password in `JIRA_URL`, change it: the
+  manifests of earlier backups still hold it.
+- A damaged `issues.json` ended the restore, the CSV export and the menu in a traceback. `--validate` now names damaged
+  files, also in backups from 1.3.2 and before, which have no checksums.
 - **Files whose names a disk refuses were missing from the backup** (#35): names with a tab on Windows, and very long
   names everywhere. The name on disk is now cleaned up and cut.
 - **A restored file kept the cleaned-up name.** It gets its original name back, also from backups that earlier versions
   made.
+- **A cut or wrong attachment counted as a good one** if the disk was full or something else than Jira answered the
+  download. Its size is now compared with the one Jira gives, a failed download leaves no file, and the manifest names
+  it. It also names a file that is gone or can't be opened when the backup ends, because a virus scanner took it for
+  example.
+  `--validate` and `--skip-existing` also find such files in backups that earlier versions made.
+- **A sign-in or maintenance page instead of Jira's answer erased data:** comments and worklogs were saved as empty and
+  the backup said complete. Such a request is now repeated, and then counts as data that could not be read. The same
+  goes for an answer that breaks off, for a list that ends too early, and for boards and sprints, whose errors nobody saw
+  before. A restore recorded the item as restored; now it looks whether it is there, and if five items in a row get
+  nothing but such pages, it stops, because the sign-in has probably expired.
+- **One request without an answer in time cost the whole backup.** Now only what it asked for is missing.
+- **A second run deleted the folder of a backup that was still being written**, which then said complete without
+  `issues.json`. A run in progress now has a lock.
+- **The cleanup deleted folders that were no backups.** It now removes only what interrupted runs left behind. A run
+  does that for its own projects, menu option 10 for all.
+- **Backups made with 1.3.0 or older** are now recognised by `--validate` and `--skip-existing` if comments are missing.
+- A backup made on Windows can be validated on Linux and macOS.
+- Only the first 50 boards of a project were saved.
+- A text with half of an emoji in it, or a damaged `manifest.json`, ended in a traceback.
+- The documented `LEGACY_KEY_JQL_TEMPLATE` used `=`, which Jira refuses for text fields.
+- `pip install -e .` and `python -m build` failed in a clone with a `backups` folder.
+- The progress line said `Issues: 100 / 0`.
 
 ---
 
@@ -33,8 +141,8 @@ every project you still can. `--validate` now tells which existing backups are a
 keeps them.
 
 ### Fixed
-- **Backup lost comments and history without a word.** Jira's `/search/jql` returns only the first 20 comments and 40
-  history entries of an issue. The backup stored that and marked itself complete. The rest is now read from the issue
+- **Backup lost comments and history without a word** (#33). Jira's `/search/jql` returns only the first 20 comments and
+  40 history entries of an issue. The backup stored that and marked itself complete. The rest is now read from the issue
   itself, and worklogs are read page by page.
 - **Backup said "complete" when data could not be read.** If the comments, history or worklogs of an issue can't be
   read, the manifest now says `complete: false` and lists the issue under `verification.not_read`.

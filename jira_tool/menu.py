@@ -5,6 +5,7 @@
 
 import logging
 import os
+import re
 import sys
 
 from jira_tool import __version__
@@ -12,15 +13,23 @@ from jira_tool.api_client import JiraApiError, JiraClient
 from jira_tool.attachments import AttachmentUploader
 from jira_tool.auth import build_session
 from jira_tool.backup import BackupManager, validate_backup
-from jira_tool.config import JiraConfig
+from jira_tool.config import JiraConfig, site_name, without_login
 from jira_tool.export import (
+    ExportError,
     export_backup_to_csv,
     format_size,
     get_backup_statistics,
 )
+from jira_tool.folders import (
+    find_leftovers,
+    find_old_backups,
+    is_backup_folder,
+    names_of_project,
+    read_manifest,
+    sub_folders,
+)
 from jira_tool.progress import ProgressTracker, RestoreError
 from jira_tool.restore import RestoreManager
-from jira_tool.utils import load_json
 
 logger = logging.getLogger("jira_tool")
 
@@ -97,6 +106,22 @@ def _pause() -> None:
     input("  Press Enter to return to menu...")
 
 
+def _ask_yes_no(question: str, default: bool = False) -> bool:
+    """Ask until the answer is one: a mistyped one must not decide anything.
+
+    Args:
+        question: Text of the prompt.
+        default: What Enter means.
+    """
+    while True:
+        answer = input(question).strip().lower()
+        if answer in ("y", "yes", "n", "no"):
+            return answer.startswith("y")
+        if not answer:
+            return default
+        print(f"  Not understood: {answer}")
+
+
 # ------------------------------------------------------------------
 # Menu actions
 # ------------------------------------------------------------------
@@ -115,13 +140,11 @@ def _menu_backup(config: JiraConfig) -> None:
     keys = [k.strip().upper() for k in keys_input.split(",") if k.strip()]
     print(f"\n  Projects to backup: {', '.join(keys)}")
 
-    skip_input = input(
-        "  Skip projects with an existing complete backup? (y/n) [y]: ",
-    ).strip().lower()
-    skip_existing = skip_input != "n"
+    skip_existing = _ask_yes_no(
+        "  Skip projects with an existing complete backup? (y/n) [y]: ", default=True,
+    )
 
-    confirm = input("  Proceed? (y/n): ").strip().lower()
-    if confirm != "y":
+    if not _ask_yes_no("  Proceed? (y/n): "):
         print("  Cancelled.")
         return
 
@@ -129,19 +152,9 @@ def _menu_backup(config: JiraConfig) -> None:
     client = JiraClient(session, config.jira_url, config)
     manager = BackupManager(client, config)
 
-    if len(keys) == 1:
-        if skip_existing:
-            existing = manager._find_existing_backup(keys[0])
-            if existing:
-                print(f"  [SKIP] {keys[0]} — backup exists: {existing}")
-                _pause()
-                return
-        backup_dir = manager.backup_project(keys[0])
+    results = manager.backup_projects(keys, skip_existing=skip_existing)
+    for backup_dir in results:
         _print_backup_summary(backup_dir)
-    else:
-        results = manager.backup_projects(keys, skip_existing=skip_existing)
-        for backup_dir in results:
-            _print_backup_summary(backup_dir)
 
     _pause()
 
@@ -150,28 +163,9 @@ def _menu_restore(config: JiraConfig) -> None:
     """List backups, pick one, and run restore."""
     print("\n--- Restore Project ---")
 
-    backups = _list_backup_dirs(config.backup_root)
-    if not backups:
-        print("  No backups found.")
-        _pause()
+    backup_dir = _pick_backup(config)
+    if backup_dir is None:
         return
-
-    print("  Available backups:")
-    for i, (name, info) in enumerate(backups, 1):
-        print(f"    {i}) {name}  ({info})")
-
-    pick = input("\n  Select backup number (or 'b' to go back): ").strip()
-    if pick.lower() == "b":
-        return
-    try:
-        idx = int(pick) - 1
-        backup_name, _ = backups[idx]
-    except (ValueError, IndexError):
-        print("  Invalid selection.")
-        _pause()
-        return
-
-    backup_dir = os.path.join(config.backup_root, backup_name)
 
     target_key = input(
         "  Target project key in Cloud: ",
@@ -180,10 +174,7 @@ def _menu_restore(config: JiraConfig) -> None:
         print("  No project key entered. Cancelled.")
         return
 
-    dry_run_input = input(
-        "  Dry run? (y/n) [n]: ",
-    ).strip().lower()
-    dry_run = dry_run_input == "y"
+    dry_run = _ask_yes_no("  Dry run? (y/n) [n]: ")
 
     # Ask which phases to run
     phases = _ask_phases()
@@ -193,8 +184,7 @@ def _menu_restore(config: JiraConfig) -> None:
     print(f"  Dry run: {dry_run}")
     enabled = [name for name, on in phases.items() if on]
     print(f"  Phases:  {', '.join(enabled)}")
-    confirm = input("  Proceed? (y/n): ").strip().lower()
-    if confirm != "y":
+    if not _ask_yes_no("  Proceed? (y/n): "):
         print("  Cancelled.")
         return
 
@@ -208,6 +198,7 @@ def _menu_restore(config: JiraConfig) -> None:
             dry_run=dry_run, phases=phases,
         )
     except RestoreError as exc:
+        logger.debug("Stopped: %s", exc)  # for the log file
         print(f"\n  [!] {exc}")
     _pause()
 
@@ -216,7 +207,7 @@ def _menu_list_backups(config: JiraConfig) -> None:
     """Show existing backups with summary info."""
     print("\n--- Existing Backups ---")
 
-    backups = _list_backup_dirs(config.backup_root)
+    backups = _list_backup_dirs(config)
     if not backups:
         print("  No backups found in:", config.backup_root)
         _pause()
@@ -246,28 +237,9 @@ def _menu_validate_backup(config: JiraConfig) -> None:
     """Check manifest against actual files."""
     print("\n--- Validate Backup ---")
 
-    backups = _list_backup_dirs(config.backup_root)
-    if not backups:
-        print("  No backups found.")
-        _pause()
+    backup_dir = _pick_backup(config)
+    if backup_dir is None:
         return
-
-    print("  Available backups:")
-    for i, (name, info) in enumerate(backups, 1):
-        print(f"    {i}) {name}  ({info})")
-
-    pick = input("\n  Select backup number (or 'b' to go back): ").strip()
-    if pick.lower() == "b":
-        return
-    try:
-        idx = int(pick) - 1
-        backup_name, _ = backups[idx]
-    except (ValueError, IndexError):
-        print("  Invalid selection.")
-        _pause()
-        return
-
-    backup_dir = os.path.join(config.backup_root, backup_name)
     print("\n  Verifying files and checksums...")
     _print_validation_report(backup_dir)
     _pause()
@@ -278,7 +250,10 @@ def _print_validation_report(backup_dir: str) -> None:
     result = validate_backup(backup_dir)
 
     if not result["manifest_found"]:
-        print("  manifest.json not found — backup is incomplete.")
+        print("  manifest.json not found - backup is incomplete.")
+        return
+    if result["manifest_damaged"]:
+        print("  manifest.json is damaged - move the folder and make a new backup.")
         return
 
     print(f"\n  Project: {result['project_key']}")
@@ -311,9 +286,17 @@ def _print_validation_report(backup_dir: str) -> None:
             f"{ver['attachments_expected']} referenced"
         )
 
+    if result["left_out"]:
+        print(f"  Left out by settings: {', '.join(result['left_out'])}")
+
     missing = result["missing"]
     failed = result["checksum_failed"]
     cut = result["cut_issues"]
+    problems = result["problems"]
+    for note in result["notes"]:
+        print(f"\n  NOTE: {note}")
+    for problem in problems:
+        print(f"\n  PROBLEM: {problem}")
     if cut:
         print(
             f"\n  CUT SHORT: {cut} issue(s) hold only part of their comments "
@@ -326,46 +309,25 @@ def _print_validation_report(backup_dir: str) -> None:
         if len(missing) > 20:
             print(f"    ... and {len(missing) - 20} more")
     if failed:
-        print(f"\n  CHECKSUM MISMATCH ({len(failed)}) — files changed/corrupt:")
+        print(f"\n  CHECKSUM MISMATCH ({len(failed)}) - files changed/corrupt:")
         for f in failed[:20]:
             print(f"    - {f}")
         if len(failed) > 20:
             print(f"    ... and {len(failed) - 20} more")
 
-    if not missing and not failed and not cut and flag is not False:
+    if not missing and not failed and not cut and not problems:
         print("\n  Backup is intact and complete.")
-    elif not missing and not failed and flag is not False:
-        print("\n  Files intact, but the backup is not complete.")
     elif not missing and not failed:
-        print("\n  Files intact, but backup was flagged incomplete at capture.")
+        print("\n  Files intact, but the backup is not complete.")
 
 
 def _menu_upload_attachments(config: JiraConfig) -> None:
     """Standalone attachment upload."""
     print("\n--- Upload Attachments Only ---")
 
-    backups = _list_backup_dirs(config.backup_root)
-    if not backups:
-        print("  No backups found.")
-        _pause()
+    backup_dir = _pick_backup(config)
+    if backup_dir is None:
         return
-
-    print("  Available backups:")
-    for i, (name, info) in enumerate(backups, 1):
-        print(f"    {i}) {name}  ({info})")
-
-    pick = input("\n  Select backup number (or 'b' to go back): ").strip()
-    if pick.lower() == "b":
-        return
-    try:
-        idx = int(pick) - 1
-        backup_name, _ = backups[idx]
-    except (ValueError, IndexError):
-        print("  Invalid selection.")
-        _pause()
-        return
-
-    backup_dir = os.path.join(config.backup_root, backup_name)
 
     target_key = input(
         "  Target project key in Cloud: ",
@@ -374,13 +336,25 @@ def _menu_upload_attachments(config: JiraConfig) -> None:
         print("  No project key entered. Cancelled.")
         return
 
-    dry_run_input = input(
-        "  Dry run? (y/n) [n]: ",
-    ).strip().lower()
-    dry_run = dry_run_input == "y"
+    dry_run = _ask_yes_no("  Dry run? (y/n) [n]: ")
 
-    confirm = input("  Proceed? (y/n): ").strip().lower()
-    if confirm != "y":
+    try:
+        earlier = ProgressTracker(backup_dir, dry_run=True).target_project
+    except RestoreError as exc:
+        print(f"\n  [!] {exc}")
+        _pause()
+        return
+    if earlier:
+        issues = f"restored into {earlier} earlier (key_mapping.json)"
+    elif config.legacy_key_jql_template:
+        issues = f"found with the query {config.legacy_key_jql_template}"
+    else:
+        issues = "unknown: there is no key_mapping.json, and LEGACY_KEY_JQL_TEMPLATE is not set"
+    print(f"\n  Backup:  {backup_dir}")
+    print(f"  Target:  {target_key}")
+    print(f"  Dry run: {dry_run}")
+    print(f"  Issues:  {issues}")
+    if not _ask_yes_no("  Proceed? (y/n): "):
         print("  Cancelled.")
         return
 
@@ -393,6 +367,7 @@ def _menu_upload_attachments(config: JiraConfig) -> None:
             backup_dir, target_key, dry_run=dry_run,
         )
     except RestoreError as exc:
+        logger.debug("Stopped: %s", exc)  # for the log file
         print(f"\n  [!] {exc}")
     _pause()
 
@@ -401,28 +376,9 @@ def _menu_export_csv(config: JiraConfig) -> None:
     """Export backup data to CSV files."""
     print("\n--- Export Backup to CSV ---")
 
-    backups = _list_backup_dirs(config.backup_root)
-    if not backups:
-        print("  No backups found.")
-        _pause()
+    backup_dir = _pick_backup(config)
+    if backup_dir is None:
         return
-
-    print("  Available backups:")
-    for i, (name, info) in enumerate(backups, 1):
-        print(f"    {i}) {name}  ({info})")
-
-    pick = input("\n  Select backup number (or 'b' to go back): ").strip()
-    if pick.lower() == "b":
-        return
-    try:
-        idx = int(pick) - 1
-        backup_name, _ = backups[idx]
-    except (ValueError, IndexError):
-        print("  Invalid selection.")
-        _pause()
-        return
-
-    backup_dir = os.path.join(config.backup_root, backup_name)
     default_output = os.path.join(backup_dir, "csv_export")
 
     output_input = input(
@@ -432,13 +388,17 @@ def _menu_export_csv(config: JiraConfig) -> None:
 
     print(f"\n  Source:  {backup_dir}")
     print(f"  Output:  {output_dir}")
-    confirm = input("  Proceed? (y/n): ").strip().lower()
-    if confirm != "y":
+    if not _ask_yes_no("  Proceed? (y/n): "):
         print("  Cancelled.")
         return
 
     print("\n  Exporting...")
-    results = export_backup_to_csv(backup_dir, output_dir)
+    try:
+        results = export_backup_to_csv(backup_dir, output_dir)
+    except (ExportError, OSError) as exc:
+        print(f"\n  [!] {exc}")
+        _pause()
+        return
 
     print(f"\n  Export complete! Files written to: {output_dir}")
     print()
@@ -452,28 +412,9 @@ def _menu_inspect_backup(config: JiraConfig) -> None:
     """Show detailed statistics for a backup."""
     print("\n--- Inspect Backup Details ---")
 
-    backups = _list_backup_dirs(config.backup_root)
-    if not backups:
-        print("  No backups found.")
-        _pause()
+    backup_dir = _pick_backup(config)
+    if backup_dir is None:
         return
-
-    print("  Available backups:")
-    for i, (name, info) in enumerate(backups, 1):
-        print(f"    {i}) {name}  ({info})")
-
-    pick = input("\n  Select backup number (or 'b' to go back): ").strip()
-    if pick.lower() == "b":
-        return
-    try:
-        idx = int(pick) - 1
-        backup_name, _ = backups[idx]
-    except (ValueError, IndexError):
-        print("  Invalid selection.")
-        _pause()
-        return
-
-    backup_dir = os.path.join(config.backup_root, backup_name)
     _print_detailed_stats(backup_dir)
     _pause()
 
@@ -545,6 +486,7 @@ def _menu_show_config(config: JiraConfig) -> None:
     print(f"    SSL verify     : {config.verify_ssl}")
     print("\n  Backup Settings")
     print(f"    Backup root    : {os.path.abspath(config.backup_root)}")
+    print(f"    Folder name    : {config.backup_folder_name}")
     print(f"    Page size      : {config.page_size}")
     print(f"    Max retries    : {config.max_retries}")
     print(f"    Read timeout   : {config.read_timeout}s")
@@ -564,7 +506,7 @@ def _menu_show_config(config: JiraConfig) -> None:
 
 
 def _menu_cleanup(config: JiraConfig) -> None:
-    """List and remove incomplete backup folders (no manifest.json)."""
+    """List and remove what interrupted backups left behind."""
     print("\n--- Cleanup Incomplete Backups ---")
 
     root = config.backup_root
@@ -574,10 +516,8 @@ def _menu_cleanup(config: JiraConfig) -> None:
         return
 
     incomplete = [
-        name
-        for name in sorted(os.listdir(root))
-        if os.path.isdir(os.path.join(root, name))
-        and not os.path.exists(os.path.join(root, name, "manifest.json"))
+        os.path.basename(folder)
+        for folder in find_leftovers(root, own=names_of_project(config))
     ]
 
     if not incomplete:
@@ -590,10 +530,7 @@ def _menu_cleanup(config: JiraConfig) -> None:
         print(f"    - {name}")
 
     print()
-    confirm = input(
-        f"  Delete all {len(incomplete)} incomplete folder(s)? (y/n): "
-    ).strip().lower()
-    if confirm != "y":
+    if not _ask_yes_no(f"  Delete all {len(incomplete)} incomplete folder(s)? (y/n): "):
         print("  Cancelled.")
         return
 
@@ -610,59 +547,112 @@ def _menu_cleanup(config: JiraConfig) -> None:
 # Helpers
 # ------------------------------------------------------------------
 
-def _list_backup_dirs(
-    backup_root: str,
-) -> list[tuple[str, str]]:
+def _list_backup_dirs(config: JiraConfig) -> list[tuple[str, str]]:
     """List backup directories with summary info.
 
     Returns:
-        List of (dir_name, summary_string) tuples.
+        List of (dir_name, summary_string) tuples. A backup of this site that
+        still is in the old default folder has its full path as the name, so
+        joining the name to BACKUP_ROOT leads to every one of them.
     """
-    if not os.path.isdir(backup_root):
-        return []
+    names = [
+        os.path.basename(folder)
+        for folder in reversed(sub_folders(config.backup_root))
+        if is_backup_folder(folder)
+    ]
+    names += [
+        os.path.abspath(folder) for folder in reversed(find_old_backups(config))
+    ]
+    return [
+        (name, _describe_backup(os.path.join(config.backup_root, name)))
+        for name in names
+    ]
 
-    results: list[tuple[str, str]] = []
-    for name in sorted(os.listdir(backup_root), reverse=True):
-        path = os.path.join(backup_root, name)
-        if not os.path.isdir(path):
-            continue
 
-        # Try to read manifest for summary
-        manifest_path = os.path.join(path, "manifest.json")
-        if os.path.exists(manifest_path):
+def _pick_backup(config: JiraConfig) -> str | None:
+    """Show the backups and let the user choose one.
+
+    Returns:
+        Path of the backup, or None if there is none or none was chosen. The
+        user knows about that by then.
+    """
+    backups = _list_backup_dirs(config)
+    if not backups:
+        print("  No backups found.")
+        _pause()
+        return None
+
+    print("  Available backups:")
+    for i, (name, info) in enumerate(backups, 1):
+        print(f"    {i}) {name}  ({info})")
+
+    pick = input("\n  Select backup number (or 'b' to go back): ").strip()
+    if pick.lower() == "b":
+        return None
+    # Not just int(): 0 and -1 would count from the end of the list.
+    if not pick.isdecimal() or not 1 <= int(pick) <= len(backups):
+        print("  Invalid selection.")
+        _pause()
+        return None
+    return os.path.join(config.backup_root, backups[int(pick) - 1][0])
+
+
+def _describe_backup(path: str) -> str:
+    """Return a one-line summary of a backup directory."""
+    if not os.path.exists(os.path.join(path, "manifest.json")):
+        return "incomplete (no manifest)"
+    manifest = read_manifest(path)
+    if manifest is None:
+        return "manifest unreadable"
+
+    dir_size = 0
+    for root, _, files in os.walk(path):
+        for fname in files:
             try:
-                manifest = load_json(manifest_path)
-                file_count = len(manifest.get("files", []))
+                dir_size += os.path.getsize(os.path.join(root, fname))
+            except OSError:
+                pass
 
-                # Compute directory size
-                dir_size = 0
-                for root, _, files in os.walk(path):
-                    for fname in files:
-                        try:
-                            dir_size += os.path.getsize(
-                                os.path.join(root, fname),
-                            )
-                        except OSError:
-                            pass
+    info = (
+        f"project={manifest.get('project_key', '?')}, "
+        f"site={site_name(str(manifest.get('source_url', '?')))}, "
+        f"files={len(manifest.get('files', []))}, "
+        f"size={format_size(dir_size)}, "
+        f"date={str(manifest.get('created_at', '?'))[:10]}"
+    )
+    left_out = [
+        name for name, on in (manifest.get("options") or {}).items() if not on
+    ]
+    if left_out:
+        info += f", without {'/'.join(left_out)}"
+    if manifest.get("complete") is False:
+        info += ", INCOMPLETE"
+    return info
 
-                info = (
-                    f"project={manifest.get('project_key', '?')}, "
-                    f"files={file_count}, "
-                    f"size={format_size(dir_size)}, "
-                    f"date={manifest.get('created_at', '?')[:10]}"
-                )
-            except Exception:
-                info = "manifest unreadable"
-        else:
-            info = "incomplete (no manifest)"
 
-        results.append((name, info))
+PHASES = ("issues", "links", "comments", "worklogs", "attachments", "statuses")
 
-    return results
+
+def _parse_phases(text: str) -> set[int]:
+    """Read phase numbers like "1,2,3", "1 2 3" or "1-3".
+
+    Raises:
+        ValueError: If something else is among them, or no number at all.
+    """
+    numbers: set[int] = set()
+    for part in re.sub(r"\s*-\s*", "-", text).replace(",", " ").split():
+        first, dash, last = part.partition("-")
+        chosen = range(int(first), int(last if dash else first) + 1)
+        if not chosen or chosen[0] < 1 or chosen[-1] > len(PHASES):
+            raise ValueError(part)
+        numbers.update(chosen)
+    if not numbers:
+        raise ValueError(text)
+    return numbers
 
 
 def _ask_phases() -> dict[str, bool]:
-    """Ask user which restore phases to run.
+    """Ask user which restore phases to run, until the answer names some.
 
     Returns:
         Dict of phase name -> enabled.
@@ -676,37 +666,28 @@ def _ask_phases() -> dict[str, bool]:
     print("    6) Restore statuses (best-effort, opt-in)")
     print("    A) Core phases 1-5 (default; excludes 6)")
 
-    choice = input(
-        "  Enter phases to run (e.g. 1,2,3 or A): ",
-    ).strip().upper()
-
-    if not choice or choice == "A":
-        return {
-            "issues": True,
-            "links": True,
-            "comments": True,
-            "worklogs": True,
-            "attachments": True,
-            "statuses": False,
-        }
-
-    selected = {c.strip() for c in choice.split(",")}
-    return {
-        "issues": "1" in selected,
-        "links": "2" in selected,
-        "comments": "3" in selected,
-        "worklogs": "4" in selected,
-        "attachments": "5" in selected,
-        "statuses": "6" in selected,
-    }
+    while True:
+        choice = input(
+            "  Enter phases to run (e.g. 1,2,3 or 1-3 or A): ",
+        ).strip().upper()
+        try:
+            selected = _parse_phases("1-5" if choice in ("", "A") else choice)
+        except ValueError:
+            print(f"  Not understood: {choice}")
+            continue
+        return {name: i in selected for i, name in enumerate(PHASES, 1)}
 
 
 def _print_backup_summary(backup_dir: str) -> None:
     """Print summary statistics after a backup completes."""
-    stats = get_backup_statistics(backup_dir)
-    print(f"\n  {'─' * 40}")
+    try:
+        stats = get_backup_statistics(backup_dir)
+    except ExportError as exc:
+        print(f"\n  [!] {exc}")
+        return
+    print(f"\n  {'-' * 40}")
     print("  Backup Summary")
-    print(f"  {'─' * 40}")
+    print(f"  {'-' * 40}")
     print(f"    Issues       : {stats['issue_count']}")
     print(f"    Comments     : {stats['comment_count']}")
     print(f"    Attachments  : {stats['attachment_count']}")
@@ -723,22 +704,24 @@ def _print_backup_summary(backup_dir: str) -> None:
 
 def _print_detailed_stats(backup_dir: str) -> None:
     """Print comprehensive backup statistics."""
-    # Read manifest
-    manifest_path = os.path.join(backup_dir, "manifest.json")
-    if os.path.exists(manifest_path):
-        manifest = load_json(manifest_path)
+    manifest = read_manifest(backup_dir)
+    if manifest:
         print(f"\n  Project     : {manifest.get('project_key', '?')}")
-        print(f"  Source      : {manifest.get('source_url', '?')}")
+        print(f"  Source      : {without_login(str(manifest.get('source_url', '?')))}")
         print(f"  Created     : {manifest.get('created_at', '?')}")
         print(f"  Tool version: {manifest.get('tool_version', '?')}")
     else:
-        print("\n  WARNING: No manifest.json — backup may be incomplete.")
+        print("\n  WARNING: No readable manifest.json - backup may be incomplete.")
 
-    stats = get_backup_statistics(backup_dir)
+    try:
+        stats = get_backup_statistics(backup_dir)
+    except ExportError as exc:
+        print(f"\n  [!] {exc}")
+        return
 
-    print(f"\n  {'─' * 45}")
+    print(f"\n  {'-' * 45}")
     print("  Overview")
-    print(f"  {'─' * 45}")
+    print(f"  {'-' * 45}")
     print(f"    Total issues     : {stats['issue_count']}")
     print(f"    Total comments   : {stats['comment_count']}")
     print(f"    Total attachments: {stats['attachment_count']}")
@@ -748,31 +731,31 @@ def _print_detailed_stats(backup_dir: str) -> None:
     print(f"    Disk size        : {format_size(stats['total_size_bytes'])}")
 
     if stats["type_counts"]:
-        print(f"\n  {'─' * 45}")
+        print(f"\n  {'-' * 45}")
         print("  Issue Types")
-        print(f"  {'─' * 45}")
+        print(f"  {'-' * 45}")
         for itype, count in stats["type_counts"].most_common():
             bar = "#" * min(count, 30)
             print(f"    {itype:<20} {count:>5}  {bar}")
 
     if stats["status_counts"]:
-        print(f"\n  {'─' * 45}")
+        print(f"\n  {'-' * 45}")
         print("  Issue Statuses")
-        print(f"  {'─' * 45}")
+        print(f"  {'-' * 45}")
         for status, count in stats["status_counts"].most_common():
             bar = "#" * min(count, 30)
             print(f"    {status:<20} {count:>5}  {bar}")
 
     if stats["priority_counts"]:
-        print(f"\n  {'─' * 45}")
+        print(f"\n  {'-' * 45}")
         print("  Priorities")
-        print(f"  {'─' * 45}")
+        print(f"  {'-' * 45}")
         for priority, count in stats["priority_counts"].most_common():
             print(f"    {priority:<20} {count:>5}")
 
     if stats["assignees"]:
-        print(f"\n  {'─' * 45}")
+        print(f"\n  {'-' * 45}")
         print("  Top Assignees")
-        print(f"  {'─' * 45}")
+        print(f"  {'-' * 45}")
         for assignee, count in stats["assignees"].most_common(10):
             print(f"    {assignee:<30} {count:>5}")

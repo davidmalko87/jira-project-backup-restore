@@ -26,7 +26,7 @@ class _FakeClient:
         self.post_calls.append(body)
         return {"issues": [], "total": 0, "nextPageToken": None}
 
-    def paginate(self, path, params=None, result_key="values", page_size=None):
+    def paginate(self, path, params=None, result_key="values", check_total=False):
         self.paginate_calls.append((path, params, result_key))
         return []
 
@@ -130,6 +130,13 @@ def _issue_with_comments(embedded: int, total: int) -> dict:
                 ],
             },
         },
+        "renderedFields": {
+            "comment": {
+                "comments": [
+                    {"id": str(i), "body": f"<p>{i}</p>"} for i in range(embedded)
+                ],
+            },
+        },
     }
 
 
@@ -162,7 +169,7 @@ class _OnePageClient(_FakeClient):
         self.post_calls.append(body)
         return {"issues": [self.issue], "total": 1, "nextPageToken": None}
 
-    def paginate(self, path, params=None, result_key="values", page_size=None):
+    def paginate(self, path, params=None, result_key="values", check_total=False):
         self.paginate_calls.append((path, params, result_key))
         if self.error is not None:
             raise self.error
@@ -324,7 +331,7 @@ class _FakeDownloadClient(_FakeClient):
         super().__init__()
         self.downloads: list[tuple] = []
 
-    def download_file(self, url, dest):
+    def download_file(self, url, dest, expected_size=None):
         self.downloads.append((url, dest))
         return True
 

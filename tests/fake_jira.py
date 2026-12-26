@@ -13,7 +13,10 @@ the rule.
 import json
 import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -23,8 +26,17 @@ from urllib.parse import parse_qs, unquote, urlsplit
 # and https://jira.atlassian.com/browse/JRACLOUD-96459 (history).
 SEARCH_MAX_COMMENTS = 20
 SEARCH_MAX_HISTORIES = 40
+# https://jira.atlassian.com/browse/JRACLOUD-34746
+SEARCH_MAX_WORKLOGS = 20
 # Largest page of the per-issue endpoints, which is also their default.
 PAGE_CAPS = {"/comment": 100, "/changelog": 100, "/worklog": 5000}
+# The same for boards and sprints.
+# https://developer.atlassian.com/cloud/jira/software/rest/api-group-board/
+BOARD_PAGE_CAP = 50
+
+# What a request has to bring, one of them: the API token "t" of me@example.com,
+# or the cookie of a browser session.
+LOGINS = {"Authorization": "Basic bWVAZXhhbXBsZS5jb206dA==", "Cookie": "session=abc"}
 
 STARTED_FORMAT = re.compile(
     r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d{4}$",
@@ -33,7 +45,16 @@ STARTED_FORMAT = re.compile(
 
 @dataclass
 class Failure:
-    """One injected fault, used up after `times` matching requests."""
+    """One injected fault, used up after `times` matching requests.
+
+    Before that it lets `skip` of them pass.
+
+    `drop` closes the connection without an answer, `hang` lets the client wait
+    for one until it gives up. `cut` carries the request out and closes the
+    connection in the middle of the answer. With `after` the request is carried
+    out before anything else goes wrong, so that only the answer is lost. With
+    `late` that happens only at the next `FakeJira.finish_late`.
+    """
 
     method: str
     pattern: str
@@ -41,8 +62,13 @@ class Failure:
     body: Any = None
     headers: dict[str, str] = field(default_factory=dict)
     times: int = 1
+    skip: int = 0
     contains: str = ""
     drop: bool = False
+    hang: bool = False
+    cut: bool = False
+    after: bool = False
+    late: bool = False
 
 
 class JiraError(Exception):
@@ -81,9 +107,51 @@ class FakeJira:
         self.media_of_me: set[str] = set()
         # False: search reports the length of a cut list as its total.
         self.honest_total = True
+        # False: search leaves the comments in renderedFields as ADF, as Jira
+        # did for years: https://jira.atlassian.com/browse/JRACLOUD-71136
+        self.search_renders_comments = True
+        # A page may hold fewer issues than asked for (reference of /search/jql).
+        self.search_page_cap = 5000
+        # True: search doesn't know the issues yet that are created through the API
+        # from now on. That can take seconds or minutes, see
+        # https://developer.atlassian.com/cloud/jira/platform/search-and-reconcile/
+        # and hours after many creations:
+        # https://jira.atlassian.com/browse/JRACLOUD-97427
+        self.search_is_behind = False
+        # Issues that exist, but that Jira can't read at the moment.
+        self.unreadable: set[str] = set()
+        # Old keys of issues that have another one now, see `move_issue`.
+        self.moved: dict[str, str] = {}
+        # What the account that asks sees instead of the name of an issue type. Names
+        # come in the language of its profile: https://support.atlassian.com/jira/kb/
+        # translated-name-and-description-set-for-a-status-reflects-differently-for-users/
+        # and https://jira.atlassian.com/browse/JRACLOUD-76699
+        self.type_names: dict[str, str] = {}
+        # Hours by which this site is ahead of UTC. Worklogs come back in its time
+        # zone, whatever they were sent in, as reported in
+        # https://jira.atlassian.com/browse/JRACLOUD-72404
+        self.utc_offset = 0
+        # True: a comment or worklog doesn't come back as it was sent, but with ids
+        # in its nodes and with the name that a mentioned person has now. No source
+        # for this one: it is there to keep the restore from relying on the opposite.
+        self.rewrites_text = False
+        # True: comments come with the newest first. The reference of
+        # /issue/{key}/comment names no order.
+        self.newest_first = False
+        self.time_tracking = True
+        # Issues whose worklogs the search index doesn't know (yet):
+        # https://community.developer.atlassian.com/t/102607
+        self.worklogs_not_indexed: set[str] = set()
+        # Fields hidden in the field configuration, which search leaves out: see
+        # "Unable to view worklog information of a Jira project issue via API"
+        # on support.atlassian.com.
+        self.hidden_fields: set[str] = set()
+        self.boards: list[dict] = []
         self.failures: list[Failure] = []
         self.calls: list[tuple[str, str]] = []
+        self._late: list[Callable[[], Any]] = []
         self._next_id = 10000
+        self._projects_made = 0
         self._lock = threading.RLock()
 
         fake = self
@@ -127,9 +195,12 @@ class FakeJira:
 
     def add_project(self, key: str, **overrides: Any) -> dict:
         """Create an empty project with the usual issue types."""
+        self._projects_made += 1
         project = {
+            "id": str(self._projects_made),
             "key": key,
             "name": key.title(),
+            "last_number": 0,
             "types": [
                 {"name": "Epic", "subtask": False, "hierarchyLevel": 1},
                 {"name": "Story", "subtask": False, "hierarchyLevel": 0},
@@ -146,6 +217,12 @@ class FakeJira:
         self.projects[key] = project
         return project
 
+    def delete_project(self, key: str) -> None:
+        """Delete a project with its issues. Its key can be used again."""
+        del self.projects[key]
+        for issue in self.project_issues(key):
+            del self.issues[issue["key"]]
+
     def add_user(self, name: str, email: str, show_email: bool = True) -> str:
         """Create a user and return the accountId."""
         account_id = f"acc-{self.new_id()}"
@@ -160,8 +237,9 @@ class FakeJira:
         issue_type = next(
             t for t in self.projects[project]["types"] if t["name"] == type_name
         )
-        number = 1 + sum(k.startswith(f"{project}-") for k in self.issues)
-        key = f"{project}-{number}"
+        # The number of a deleted issue is never used again.
+        self.projects[project]["last_number"] += 1
+        key = f"{project}-{self.projects[project]['last_number']}"
         self.issues[key] = {
             "id": self.new_id(), "key": key,
             "fields": {
@@ -169,9 +247,27 @@ class FakeJira:
                 "project": {"key": project}, "labels": [],
                 "status": {"name": "To Do"}, "attachment": [], **fields,
             },
-            "comments": [], "worklogs": [], "histories": [],
+            "comments": [], "worklogs": [], "histories": [], "indexed": True,
         }
         return key
+
+    def move_issue(self, key: str, new_key: str) -> None:
+        """Give an issue another key, as a move or a new key of its project does.
+
+        The old one still leads to it ("check for moved issues" in the reference of
+        /issue/{issueIdOrKey} and of /issue/bulkfetch), but the answer has the new one.
+        """
+        issue = self.issues.pop(key)
+        issue["key"] = new_key
+        issue["fields"]["project"] = {"key": new_key.rsplit("-", 1)[0]}
+        self.issues[new_key] = issue
+        self.moved[key] = new_key
+        self.links = [
+            (t, self.moved.get(a, a), self.moved.get(b, b)) for t, a, b in self.links
+        ]
+        for child in self.issues.values():
+            if (child["fields"].get("parent") or {}).get("key") == key:
+                child["fields"]["parent"] = {"key": new_key}
 
     def add_comment(self, key: str, body: Any, **extra: Any) -> dict:
         """Append a comment to an issue."""
@@ -194,11 +290,26 @@ class FakeJira:
         self.issues[key]["fields"]["attachment"].append(attachment)
         return attachment
 
+    def add_board(self, project: str, kind: str = "scrum", sprints: int = 0) -> dict:
+        """Create a board of a project, with numbered sprints."""
+        board = {
+            "id": int(self.new_id()), "name": f"Board of {project}", "type": kind,
+            "project": project,
+            "sprints": [{"id": n, "name": f"Sprint {n}"} for n in range(1, sprints + 1)],
+        }
+        self.boards.append(board)
+        return board
+
     def fail(self, method: str, pattern: str, **options: Any) -> Failure:
         """Make the next matching request(s) fail; see `Failure`."""
         failure = Failure(method, pattern, **options)
         self.failures.append(failure)
         return failure
+
+    def finish_late(self) -> None:
+        """Carry out what was asked for by requests that ended with a `late` fault."""
+        while self._late:
+            self._late.pop(0)()
 
     def project_issues(self, project: str) -> list[dict]:
         """Return a project's issues in creation order."""
@@ -239,26 +350,40 @@ class FakeJira:
                 ),
                 None,
             )
+            answer = None
+            if fault and fault.skip:
+                fault.skip -= 1
+                fault = None
             if fault:
                 fault.times -= 1
-                if fault.drop:
-                    request.close_connection = True
-                    request.connection.close()
-                    return
-                self._send(request, fault.status, fault.body, fault.headers)
-                return
-            try:
-                status, body = self._route(method, path, parse_qs(url.query), raw, request)
-            except JiraError as exc:
-                status, body = exc.status, exc.payload
-        self._send(request, status, body)
+                answer = fault.status, fault.body, fault.headers
+            work = partial(self._route, method, path, parse_qs(url.query), raw, request)
+            if fault and fault.late:
+                self._late.append(work)
+            if not fault or fault.cut or fault.after:
+                try:
+                    real = work()
+                except JiraError as exc:
+                    real = exc.status, exc.payload
+                if not fault or fault.cut:
+                    answer = real
+        if fault and fault.hang:
+            # The connection stays open, and the client closes it. If that doesn't
+            # happen, a test should fail and not wait for ever.
+            request.connection.settimeout(10)
+            return
+        if fault and fault.drop:
+            request.close_connection = True
+            request.connection.close()
+            return
+        self._send(request, *answer, cut=fault is not None and fault.cut)
 
     @staticmethod
     def _send(
         request: BaseHTTPRequestHandler, status: int, body: Any,
-        headers: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None, cut: bool = False,
     ) -> None:
-        """Send JSON, raw bytes, text, or an empty answer."""
+        """Send JSON, raw bytes, text, or an empty answer, whole or half of it."""
         if isinstance(body, bytes):
             data = body
         elif isinstance(body, str):
@@ -270,32 +395,49 @@ class FakeJira:
             request.send_header(name, value)
         request.send_header("Content-Length", str(len(data)))
         request.end_headers()
+        if cut:
+            data = data[:len(data) // 2]
+            request.close_connection = True
         request.wfile.write(data)
 
     def _route(
         self, method: str, path: str, query: dict[str, list[str]], raw: bytes,
         request: BaseHTTPRequestHandler,
-    ) -> tuple[int, Any]:
+    ) -> tuple[int, Any] | tuple[int, Any, dict[str, str]]:
         """Dispatch a request to the right behaviour."""
-        if path.startswith("/rest/agile/"):
-            return 200, {"values": [], "isLast": True}
+        # The files are on another host, whose addresses need no login.
+        if not path.startswith("/media/") and not any(
+            request.headers.get(name) == value for name, value in LOGINS.items()
+        ):
+            raise JiraError(401, None, "Client must be authenticated to access this resource.")
+        if match := re.fullmatch(r"/rest/agile/1.0/board(?:/(\d+)/(\w+))?", path):
+            return 200, self._agile(match[1], match[2], query)
         if match := re.fullmatch(r"/rest/api/3/attachment/content/(\d+)", path):
+            if match[1] not in self.files:
+                raise JiraError(404, None, f"The attachment with id '{match[1]}' does not exist")
+            # The file is somewhere else (303 in the reference of this path).
+            return 303, None, {"Location": f"{self.url}/media/{match[1]}"}
+        if match := re.fullmatch(r"/media/(\d+)", path):
             return 200, self.files[match[1]]
+        if path == "/rest/api/3/configuration":
+            return 200, {"attachmentsEnabled": True, "timeTrackingEnabled": self.time_tracking}
         if match := re.fullmatch(r"/rest/api/3/project/([A-Z0-9]+)(/\w+)?", path):
             return 200, self._project(match[1], match[2])
         if path == "/rest/api/3/user/search":
             return 200, self._user_search(query["query"][0])
         if match := re.fullmatch(r"/rest/api/3/issue/([A-Z0-9]+-\d+)(/\w+)?", path):
-            issue = self.issues.get(match[1])
+            issue = self.issues.get(self.moved.get(match[1], match[1]))
             if issue is None:
                 raise JiraError(404, None, "Issue does not exist or you do not have permission")
             if method == "GET":
                 return 200, self._issue_read(issue, match[2], query)
             return self._issue_write(issue, match[2], raw, request)
 
-        body = json.loads(raw or b"{}")
+        body = self._json(raw)
         if path == "/rest/api/3/issue":
             return 201, self._create_issue(body)
+        if path == "/rest/api/3/issue/bulkfetch":
+            return 200, self._bulk_fetch(body)
         if path == "/rest/api/3/issueLink":
             return self._create_link(body)
         if path == "/rest/api/3/search/approximate-count":
@@ -314,7 +456,29 @@ class FakeJira:
             return [{"name": n} for n in project[part[1:]]]
         if part == "/role":
             return {r: f"{self.url}/role/{r}" for r in project["roles"]}
-        return {"key": key, "name": project["name"]}
+        return {"id": project["id"], "key": key, "name": project["name"]}
+
+    def _agile(self, board_id: str | None, part: str | None, query: dict[str, list[str]]) -> dict:
+        """List boards, or show the configuration or the sprints of one."""
+        if board_id is None:
+            shown = ("id", "name", "type")
+            rows = [
+                {name: board[name] for name in shown} for board in self.boards
+                if board["project"] == query["projectKeyOrId"][0]
+            ]
+        else:
+            board = next(b for b in self.boards if b["id"] == int(board_id))
+            if part == "configuration":
+                return {"id": board["id"], "name": board["name"], "columnConfig": {"columns": []}}
+            if board["type"] != "scrum":
+                raise JiraError(400, None, "The board does not support sprints")
+            rows = board["sprints"]
+        start = int(query.get("startAt", ["0"])[0])
+        size = min(int(query.get("maxResults", [BOARD_PAGE_CAP])[0]), BOARD_PAGE_CAP)
+        return {
+            "maxResults": size, "startAt": start, "total": len(rows),
+            "isLast": start + size >= len(rows), "values": rows[start:start + size],
+        }
 
     def _user_search(self, query: str) -> list[dict]:
         """Match the start of the name or of the address, as Jira does."""
@@ -330,11 +494,44 @@ class FakeJira:
         ]
 
     def _jql(self, jql: str) -> list[dict]:
-        """Find a project's issues, optionally by the start of the summary."""
-        found = self.project_issues(re.search(r'project = "?(\w+)', jql)[1])
-        text = re.search(r'summary ~ "([^"]+)"', jql)
-        if text:
-            return [i for i in found if i["fields"]["summary"].startswith(text[1])]
+        """Find issues by the clauses this tool uses, joined with AND.
+
+        Everything else is refused, the way Jira refuses what it can't read.
+        Otherwise a new query would pass its test with half of it ignored.
+        """
+        conditions, *order = re.split(r"\s+ORDER BY\s+", jql, flags=re.IGNORECASE)
+        found = [i for i in self.issues.values() if i["indexed"]]
+        if order:
+            match = re.fullmatch(r"(?:created|key)(?: (ASC|DESC))?", order[0], re.IGNORECASE)
+            if match is None:
+                raise JiraError(400, None, f"Error in the JQL Query: ORDER BY {order[0]}")
+            if (match[1] or "").upper() == "DESC":
+                found.reverse()
+        for clause in re.split(r"\s+AND\s+", conditions, flags=re.IGNORECASE):
+            if match := re.fullmatch(r'project = "?(\w+)"?', clause):
+                if match[1] not in self.projects:
+                    # https://jira.atlassian.com/browse/JRACLOUD-36370
+                    raise JiraError(
+                        400, None,
+                        f"The value '{match[1]}' does not exist for the field 'project'.",
+                    )
+                found = [i for i in found if i["fields"]["project"]["key"] == match[1]]
+            elif match := re.fullmatch(r'summary ~ "([^"]+)"', clause):
+                found = [i for i in found if i["fields"]["summary"].startswith(match[1])]
+            elif re.fullmatch(r"worklogDate is not EMPTY", clause, re.IGNORECASE):
+                # Only there while time tracking is on, see "Worklog date" in
+                # https://support.atlassian.com/jira-software-cloud/docs/jql-fields/
+                if not self.time_tracking:
+                    raise JiraError(
+                        400, None, "Field 'worklogDate' does not exist or you do not "
+                        "have permission to view it.",
+                    )
+                found = [
+                    i for i in found
+                    if i["worklogs"] and i["key"] not in self.worklogs_not_indexed
+                ]
+            else:
+                raise JiraError(400, None, f"Error in the JQL Query: {clause}")
         return found
 
     def _cut(self, rows: list[dict], name: str, limit: int) -> dict:
@@ -367,10 +564,25 @@ class FakeJira:
                 "comment": self._cut(issue["comments"], "comments", comments),
             },
         }
+        kind = issue["fields"]["issuetype"]
+        view["fields"]["issuetype"] = {
+            **kind, "name": self.type_names.get(kind["name"], kind["name"]),
+        }
+        if self.time_tracking:
+            view["fields"]["worklog"] = self._cut(
+                issue["worklogs"], "worklogs", SEARCH_MAX_WORKLOGS,
+            )
+        for name in self.hidden_fields:
+            view["fields"].pop(name, None)
         if "changelog" in expand:
-            view["changelog"] = self._cut(issue["histories"], "histories", histories)
+            # The most recent entry comes first (`expand` in the reference of
+            # /search/jql); the issue's own /changelog begins with the oldest.
+            view["changelog"] = self._cut(issue["histories"][::-1], "histories", histories)
         if "renderedFields" in expand:
-            rendered = [{**c, "body": self.html(c["body"])} for c in issue["comments"]]
+            rendered = [
+                {**c, "body": self.html(c["body"])} if self.search_renders_comments else c
+                for c in issue["comments"]
+            ]
             view["renderedFields"] = {
                 "description": self.html(issue["fields"].get("description")),
                 "comment": self._cut(rendered, "comments", comments),
@@ -380,43 +592,118 @@ class FakeJira:
     def _search(self, body: dict) -> dict:
         found = self._jql(body["jql"])
         start = int(body.get("nextPageToken") or 0)
-        end = start + body["maxResults"]
+        end = start + min(body.get("maxResults", 50), self.search_page_cap)
         page: dict = {
             "issues": [
                 self._full(
                     i, SEARCH_MAX_COMMENTS, SEARCH_MAX_HISTORIES, body.get("expand", ""),
                 )
+                # Without `fields` an answer holds nothing but ids.
+                if body.get("fields") == ["*all"] else self._only(i, body.get("fields") or [])
                 for i in found[start:end]
             ],
+            "isLast": end >= len(found),
         }
         if end < len(found):
             page["nextPageToken"] = str(end)
         return page
 
+    def _only(self, issue: dict, names: list[str]) -> dict:
+        """Render an issue with these fields and no others."""
+        fields = self._full(issue, 5000, 5000)["fields"]
+        return {
+            "id": issue["id"], "key": issue["key"],
+            "fields": {name: fields[name] for name in names if name in fields},
+        }
+
+    def _bulk_fetch(self, body: dict) -> dict:
+        """Read up to 100 issues by key ("Bulk fetch issues" in the reference).
+
+        They come sorted by id. A key without an issue is left out silently;
+        `issueErrors` is for an issue that Jira "can't return [...] due to a
+        retriable error or payload constraint" (schema BulkIssueResults).
+        """
+        keys = body["issueIdsOrKeys"]
+        if not 0 < len(keys) <= 100:
+            raise JiraError(400, None, f"{len(keys)} issues requested")
+        keys = [self.moved.get(key, key) for key in keys]
+        found = [self.issues[key] for key in keys if key in self.issues]
+        return {
+            "issues": [
+                self._only(i, body["fields"]) for i in sorted(found, key=lambda i: int(i["id"]))
+                if i["key"] not in self.unreadable
+            ],
+            "issueErrors": [
+                {"id": i["id"], "errorMessage": "Try again later"}
+                for i in found if i["key"] in self.unreadable
+            ],
+        }
+
     def _issue_read(self, issue: dict, part: str | None, query: dict[str, list[str]]) -> dict:
         if part is None:
+            if "fields" in query:
+                return self._only(issue, query["fields"][0].split(","))
             return self._full(issue, 5000, 5000)
         if part == "/transitions":
             project = self.projects[issue["fields"]["project"]["key"]]
             targets = project["transitions"].get(issue["fields"]["status"]["name"], [])
             return {"transitions": [{"id": t, "to": {"name": t}} for t in targets]}
+        if part == "/worklog" and not self.time_tracking:
+            # One of the reasons the reference gives for a 404 here.
+            raise JiraError(404, None, "Time tracking is not enabled")
         source, name = {
             "/comment": ("comments", "comments"),
             "/changelog": ("histories", "values"),
             "/worklog": ("worklogs", "worklogs"),
         }[part]
         rows = issue[source]
+        if part == "/comment" and self.newest_first:
+            rows = rows[::-1]
         cap = PAGE_CAPS[part]
         start = int(query.get("startAt", ["0"])[0])
         size = min(int(query.get("maxResults", [cap])[0]), cap)
         if "renderedBody" in query.get("expand", []):
             rows = [{**c, "renderedBody": self.html(c["body"])} for c in rows]
+        if part == "/worklog":
+            rows = [
+                {**w, "started": self._local(w["started"])} if "started" in w else w
+                for w in rows
+            ]
+        if self.rewrites_text:
+            rows = [self._rewritten(row) for row in rows]
         return {
             name: rows[start:start + size], "startAt": start,
             "maxResults": size, "total": len(rows),
         }
 
+    def _rewritten(self, node: Any) -> Any:
+        """Copy a text the way `rewrites_text` describes."""
+        if isinstance(node, list):
+            return [self._rewritten(child) for child in node]
+        if not isinstance(node, dict):
+            return node
+        copy = {name: self._rewritten(value) for name, value in node.items()}
+        if "type" in node and node["type"] not in ("doc", "text", "role", "group"):
+            copy["attrs"] = {**(copy.get("attrs") or {}), "localId": self.new_id()}
+            if node["type"] == "mention":
+                copy["attrs"]["text"] = "@Somebody Else"
+        return copy
+
+    def _local(self, started: str) -> str:
+        """Write a time the way this site does."""
+        zone = timezone(timedelta(hours=self.utc_offset))
+        moment = datetime.strptime(started, "%Y-%m-%dT%H:%M:%S.%f%z").astimezone(zone)
+        return f"{moment:%Y-%m-%dT%H:%M:%S}.{moment.microsecond // 1000:03}{moment:%z}"
+
     # ---- writes --------------------------------------------------------
+
+    @staticmethod
+    def _json(raw: bytes) -> dict:
+        """Read a request body. One that isn't JSON is a 400 on every path."""
+        try:
+            return json.loads(raw or b"{}")
+        except ValueError:
+            raise JiraError(400, None, "Unexpected character in the request") from None
 
     def _known_account(self, value: dict) -> bool:
         return any(u["accountId"] == value.get("id") for u in self.users)
@@ -462,6 +749,7 @@ class FakeJira:
         self.issues[key]["fields"].update(
             {k: v for k, v in fields.items() if k not in ("project", "issuetype")},
         )
+        self.issues[key]["indexed"] = not self.search_is_behind
         return {"id": self.issues[key]["id"], "key": key}
 
     def _create_link(self, body: dict) -> tuple[int, None]:
@@ -469,9 +757,14 @@ class FakeJira:
             raise JiraError(
                 404, None, f"No issue link type with name '{body['type']['name']}' found.",
             )
-        self.links.append((
-            body["type"]["name"], body["inwardIssue"]["key"], body["outwardIssue"]["key"],
-        ))
+        ends = [
+            self.moved.get(key, key)
+            for key in (body["inwardIssue"]["key"], body["outwardIssue"]["key"])
+        ]
+        # One of the reasons that the reference of /issueLink gives for a 404.
+        if not all(key in self.issues for key in ends):
+            raise JiraError(404, None, "Issue does not exist")
+        self.links.append((body["type"]["name"], *ends))
         return 201, None
 
     def _issue_write(
@@ -479,8 +772,12 @@ class FakeJira:
     ) -> tuple[int, Any]:
         if part == "/attachments":
             return 200, self._upload(issue, raw, request)
-        body = json.loads(raw or b"{}")
+        body = self._json(raw)
         if part == "/transitions":
+            # Only what GET offers, so a transition can't be carried out twice.
+            offered = self._issue_read(issue, part, {})["transitions"]
+            if body["transition"]["id"] not in [t["id"] for t in offered]:
+                raise JiraError(400, None, "The transition is not valid for this issue")
             issue["fields"]["status"] = {"name": body["transition"]["id"]}
             return 204, None
 
@@ -514,6 +811,8 @@ class FakeJira:
     def _upload(self, issue: dict, raw: bytes, request: BaseHTTPRequestHandler) -> list[dict]:
         if request.headers.get("X-Atlassian-Token") != "no-check":
             raise JiraError(403, None, "XSRF check failed")
+        if "multipart/form-data" not in request.headers["Content-Type"]:
+            raise JiraError(415)  # the reference takes nothing else
         boundary = re.search(r"boundary=(\S+)", request.headers["Content-Type"])[1]
         head, _, content = raw.split(f"--{boundary}".encode())[1].partition(b"\r\n\r\n")
         disposition = head.decode()

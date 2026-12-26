@@ -4,7 +4,10 @@
 """Offline tests for the two-pass epic->regular->subtask ordering and the
 default restore phase set."""
 
+from collections.abc import Callable
+
 from jira_tool.restore import _is_subtask, _issue_sort_key
+from tests.fake_jira import FakeJira
 
 
 def _issue(itype):
@@ -44,25 +47,24 @@ def test_helpers_tolerate_missing_fields():
     assert _is_subtask({}) is False
 
 
-def test_two_pass_simulation():
-    """Simulate the two-pass loop: every parent must be created before any
-    sub-task that depends on it."""
-    issues = [
-        {"key": "P-3", "fields": {"issuetype": {"name": "Sub-task"},
-                                  "parent": {"key": "P-1"}}},
-        {"key": "P-1", "fields": {"issuetype": {"name": "Task"}}},
-        {"key": "P-2", "fields": {"issuetype": {"name": "Epic"}}},
-    ]
-    created_order = []
-    for pass_num in (0, 1):
-        for issue in sorted(issues, key=_issue_sort_key):
-            if pass_num == 0 and _is_subtask(issue):
-                continue
-            if pass_num == 1 and not _is_subtask(issue):
-                continue
-            created_order.append(issue["key"])
+def test_restore_creates_parents_first(
+    jira: FakeJira, backup: Callable, restore: Callable,
+) -> None:
+    """Epics, then the others, then sub-tasks, whatever their order in the backup."""
+    child = jira.add_issue("SRC", "Sub-task", "Child")
+    task = jira.add_issue("SRC", "Task", "Task")
+    jira.add_issue("SRC", "Epic", "Epic")
+    jira.issues[child]["fields"]["parent"] = {"key": task}
+    assert restore(backup()) is True
+    created = [issue["fields"]["summary"] for issue in jira.project_issues("DST")]
+    assert created == ["Epic", "Task", "Child"]
 
-    # Parent P-1 created before sub-task P-3.
-    assert created_order.index("P-1") < created_order.index("P-3")
-    # Epic created in the first pass.
-    assert created_order[0] == "P-2"
+
+def test_sub_task_whose_parent_is_only_in_the_epic_field(
+    jira: FakeJira, backup: Callable, restore: Callable,
+) -> None:
+    epic = jira.add_issue("SRC", "Epic", "Epic")
+    jira.add_issue("SRC", "Sub-task", "Child", customfield_10008={"key": epic})
+    assert restore(backup()) is True
+    new_epic = jira.by_summary("DST", "Epic")["key"]
+    assert jira.by_summary("DST", "Child")["fields"]["parent"] == {"key": new_epic}
