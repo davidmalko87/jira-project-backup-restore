@@ -1,16 +1,25 @@
 # Credentials — NEVER commit
 .env
+.env.*
+!.env.example
+*.curl
 
 # Backup data
 backups/
+csv_export/
+*.csv
 
 # Python
+.venv/
+venv/
 __pycache__/
 *.pyc
 *.pyo
 *.egg-info/
 dist/
 build/
+.pytest_cache/
+.ruff_cache/
 
 # Logs
 *.log

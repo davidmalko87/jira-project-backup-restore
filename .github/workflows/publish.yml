@@ -6,8 +6,35 @@ on:
       - "v*"
 
 jobs:
+  test:
+    name: Check the version and run the tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # The tests compare the other places that name the version with this one.
+      - name: Check that the tag is this version
+        run: |
+          VERSION=$(python -c "import jira_tool; print(jira_tool.__version__)")
+          echo "tag $GITHUB_REF_NAME, version $VERSION"
+          test "$GITHUB_REF_NAME" = "v$VERSION"
+
+      - name: Lint and test
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          ruff check .
+          pytest -q
+
   publish:
     name: Publish to PyPI
+    needs: test
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

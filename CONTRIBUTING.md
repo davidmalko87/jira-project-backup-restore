@@ -5,12 +5,14 @@
 ```bash
 git clone https://github.com/davidmalko87/jira-project-backup-restore.git
 cd jira-project-backup-restore
-pip install -e ".[test]" ruff   # editable install + pytest + ruff
+pip install -e ".[dev]"         # editable install + pytest + ruff
 ruff check .                    # lint, as CI runs it
 pytest -q                       # tests, as CI runs it
 ```
 
 After the editable install, the `jira-backup` command runs your working copy; `python main.py` works too.
+
+CI does this on Python 3.10 to 3.15 on Linux, and runs the tests on Windows as well. The lint rules are named in `pyproject.toml` (`[tool.ruff.lint]`), so every version of ruff checks the same ones. The tests need no network and no account: they run whole backups and restores against `tests/fake_jira.py`. Messages to the user are plain ASCII, which a test checks.
 
 ---
 
@@ -47,7 +49,7 @@ The version is stored in **two places that must always match**:
    - Short description of the change.
    ```
 
-All three files must be updated together in the same commit as the change that warrants the bump.
+All three files must be updated together in the same commit as the change that warrants the bump, and so must the version in the README's sample menu banner. A test fails if they differ.
 
 ---
 
@@ -76,7 +78,7 @@ git push
 - Click **Publish release**
 
 ### 4. PyPI upload runs automatically
-Pushing the `vX.Y.Z` tag (publishing the release creates it) triggers the **Publish to PyPI** workflow (`.github/workflows/publish.yml`). It builds the package and uploads it with PyPI trusted publishing — no API token is needed. Check that the run succeeded under **Actions**.
+Pushing the `vX.Y.Z` tag (publishing the release creates it) triggers the **Publish to PyPI** workflow (`.github/workflows/publish.yml`). It stops if the tag isn't the version in the code or if lint or a test fails. Otherwise it builds the package and uploads it with PyPI trusted publishing — no API token is needed. Check that the run succeeded under **Actions**.
 
 Do **not** also upload with `twine`: once the workflow has published, PyPI rejects the same version with `File already exists`. Only if the workflow cannot run, upload by hand as a fallback:
 

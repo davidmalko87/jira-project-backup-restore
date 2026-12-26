@@ -10,11 +10,40 @@ useful for auditing, sharing, and analysis outside of Jira.
 import csv
 import logging
 import os
+import re
 from collections import Counter
+from collections.abc import Callable
+from typing import Any
 
 from jira_tool.utils import load_json
 
 logger = logging.getLogger("jira_tool")
+
+# Names of the two custom fields that have a column of their own, and the id
+# that each has on many sites. It is different on others.
+STORY_POINTS = ("Story Points", "Story point estimate")
+STORY_POINTS_ID = "customfield_10016"
+EPIC_LINK = ("Epic Link",)
+EPIC_LINK_ID = "customfield_10008"
+
+
+class ExportError(Exception):
+    """A backup can't be exported; the message tells the user why."""
+
+
+def _read(backup_dir: str, *name: str) -> Any:
+    """Read a JSON file of a backup. Returns None if there is no such file.
+
+    Raises:
+        ExportError: If it is damaged.
+    """
+    path = os.path.join(backup_dir, *name)
+    try:
+        return load_json(path)
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise ExportError(f"{path} is damaged: {exc}") from exc
 
 
 def export_backup_to_csv(backup_dir: str, output_dir: str) -> dict[str, int]:
@@ -26,45 +55,96 @@ def export_backup_to_csv(backup_dir: str, output_dir: str) -> dict[str, int]:
 
     Returns:
         Dict mapping CSV filename to row count written.
+
+    Raises:
+        ExportError: If the folder is no backup or has a damaged file. Then
+            nothing is written.
     """
+    issues = _read(backup_dir, "issues.json")
+    if issues is None:
+        raise ExportError(
+            f"{backup_dir} has no issues.json, so it is not a backup folder."
+        )
+    worklogs = _read(backup_dir, "worklogs", "worklogs.json")
+    components = _read(backup_dir, "components.json")
+    versions = _read(backup_dir, "versions.json")
+
     os.makedirs(output_dir, exist_ok=True)
-    results: dict[str, int] = {}
-
-    issues_path = os.path.join(backup_dir, "issues.json")
-    if os.path.exists(issues_path):
-        issues = load_json(issues_path)
-        count = _export_issues_csv(issues, output_dir)
-        results["issues.csv"] = count
-
-        count = _export_comments_csv(issues, output_dir)
-        results["comments.csv"] = count
-    else:
-        logger.warning("  issues.json not found — skipping issue/comment export.")
-
-    worklogs_path = os.path.join(backup_dir, "worklogs", "worklogs.json")
-    if os.path.exists(worklogs_path):
-        worklogs = load_json(worklogs_path)
-        count = _export_worklogs_csv(worklogs, output_dir)
-        results["worklogs.csv"] = count
-    else:
-        logger.info("  No worklogs found — skipping worklog export.")
-
-    components_path = os.path.join(backup_dir, "components.json")
-    if os.path.exists(components_path):
-        components = load_json(components_path)
-        count = _export_components_csv(components, output_dir)
-        results["components.csv"] = count
-
-    versions_path = os.path.join(backup_dir, "versions.json")
-    if os.path.exists(versions_path):
-        versions = load_json(versions_path)
-        count = _export_versions_csv(versions, output_dir)
-        results["versions.csv"] = count
-
+    story_point_ids, epic_link_ids = find_field_ids(backup_dir, issues)
+    results: dict[str, int] = {
+        "issues.csv": _export_issues_csv(
+            issues, output_dir, story_point_ids, epic_link_ids,
+        ),
+        "comments.csv": _export_comments_csv(issues, output_dir),
+        # Written even if there is nothing for them: the folder may hold the files
+        # of another backup, which would look like a part of this report.
+        "worklogs.csv": _export_worklogs_csv(worklogs or {}, output_dir),
+        "components.csv": _export_components_csv(components or [], output_dir),
+        "versions.csv": _export_versions_csv(versions or [], output_dir),
+    }
     return results
 
 
-def _export_issues_csv(issues: list[dict], output_dir: str) -> int:
+def _field_names(backup_dir: str, issues: list[dict]) -> dict[str, set[str]]:
+    """Return all names of each field by its id, as far as the backup has them.
+
+    It holds no list of fields. But the history of an issue names each field
+    that was changed, and a board the one that it uses for estimates. The
+    history has the name in the language of whoever made the change, and it
+    keeps the old one if a field is renamed:
+    https://jira.atlassian.com/browse/JRACLOUD-99411
+    https://jira.atlassian.com/browse/JRACLOUD-74901
+    """
+    names: dict[str, set[str]] = {}
+    for issue in issues:
+        for entry in (issue.get("changelog") or {}).get("histories") or []:
+            for item in entry.get("items") or []:
+                if item.get("fieldId"):
+                    names.setdefault(item["fieldId"], set()).add(item.get("field"))
+    for file in sorted(os.listdir(backup_dir)):
+        if not (file.startswith("board_") and file.endswith("_config.json")):
+            continue
+        try:
+            board = _read(backup_dir, file) or {}
+        except ExportError as exc:
+            logger.warning("  %s", exc)
+            continue
+        field = (board.get("estimation") or {}).get("field") or {}
+        if field.get("fieldId"):
+            names.setdefault(field["fieldId"], set()).add(field.get("displayName"))
+    return names
+
+
+def find_field_ids(backup_dir: str, issues: list[dict]) -> tuple[list[str], list[str]]:
+    """Return the ids of the fields for story points and for the epic link.
+
+    The id that is usual elsewhere comes last, and only if its values are of the
+    right kind: on this site it can be any other field.
+    """
+    names = _field_names(backup_dir, issues)
+
+    def ids(wanted: tuple[str, ...], usual: str, fits: Callable[[Any], bool]) -> list[str]:
+        found = [field_id for field_id, known in names.items() if known & set(wanted)]
+        values = ((issue.get("fields") or {}).get(usual) for issue in issues)
+        if usual not in found and all(fits(v) for v in values if v is not None):
+            found.append(usual)
+        return found
+
+    return (
+        ids(STORY_POINTS, STORY_POINTS_ID, lambda value: type(value) in (int, float)),
+        ids(EPIC_LINK, EPIC_LINK_ID, _is_issue_key),
+    )
+
+
+def _is_issue_key(value: Any) -> bool:
+    """True for what an epic link holds: an issue key, or an object with one."""
+    key = value.get("key") if isinstance(value, dict) else value
+    return isinstance(key, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*-\d+", key) is not None
+
+
+def _export_issues_csv(
+    issues: list[dict], output_dir: str, story_point_ids: list[str], epic_link_ids: list[str],
+) -> int:
     """Export issues to CSV."""
     path = os.path.join(output_dir, "issues.csv")
     headers = [
@@ -76,7 +156,7 @@ def _export_issues_csv(issues: list[dict], output_dir: str) -> int:
         "Comment Count", "Attachment Count",
     ]
 
-    with open(path, "w", newline="", encoding="utf-8") as f:
+    with open(path, "w", newline="", encoding="utf-8", errors="replace") as f:
         writer = csv.writer(f)
         writer.writerow(headers)
 
@@ -102,8 +182,8 @@ def _export_issues_csv(issues: list[dict], output_dir: str) -> int:
                 "; ".join(
                     v.get("name", "") for v in (fields.get("fixVersions") or [])
                 ),
-                _story_points(fields),
-                _epic_link(fields),
+                _story_points(fields, story_point_ids),
+                _epic_link(fields, epic_link_ids),
                 _nested(fields, "parent", "key"),
                 len(
                     ((fields.get("comment") or {}).get("comments") or [])
@@ -123,7 +203,7 @@ def _export_comments_csv(issues: list[dict], output_dir: str) -> int:
     ]
     count = 0
 
-    with open(path, "w", newline="", encoding="utf-8") as f:
+    with open(path, "w", newline="", encoding="utf-8", errors="replace") as f:
         writer = csv.writer(f)
         writer.writerow(headers)
 
@@ -164,7 +244,7 @@ def _export_worklogs_csv(worklogs: dict, output_dir: str) -> int:
     ]
     count = 0
 
-    with open(path, "w", newline="", encoding="utf-8") as f:
+    with open(path, "w", newline="", encoding="utf-8", errors="replace") as f:
         writer = csv.writer(f)
         writer.writerow(headers)
 
@@ -196,7 +276,7 @@ def _export_components_csv(components: list[dict], output_dir: str) -> int:
     path = os.path.join(output_dir, "components.csv")
     headers = ["Name", "Description", "Lead"]
 
-    with open(path, "w", newline="", encoding="utf-8") as f:
+    with open(path, "w", newline="", encoding="utf-8", errors="replace") as f:
         writer = csv.writer(f)
         writer.writerow(headers)
         for comp in components:
@@ -214,7 +294,7 @@ def _export_versions_csv(versions: list[dict], output_dir: str) -> int:
     path = os.path.join(output_dir, "versions.csv")
     headers = ["Name", "Description", "Released", "Release Date", "Start Date"]
 
-    with open(path, "w", newline="", encoding="utf-8") as f:
+    with open(path, "w", newline="", encoding="utf-8", errors="replace") as f:
         writer = csv.writer(f)
         writer.writerow(headers)
         for ver in versions:
@@ -240,6 +320,9 @@ def get_backup_statistics(backup_dir: str) -> dict:
         priority_counts, comment_count, attachment_count,
         worklog_count, component_count, version_count,
         total_size_bytes, assignees.
+
+    Raises:
+        ExportError: If a file of the backup is damaged.
     """
     stats: dict = {
         "issue_count": 0,
@@ -265,49 +348,38 @@ def get_backup_statistics(backup_dir: str) -> dict:
                 pass
 
     # Issues
-    issues_path = os.path.join(backup_dir, "issues.json")
-    if os.path.exists(issues_path):
-        issues = load_json(issues_path)
-        stats["issue_count"] = len(issues)
+    issues = _read(backup_dir, "issues.json") or []
+    stats["issue_count"] = len(issues)
 
-        for issue in issues:
-            fields = issue.get("fields", {}) or {}
-            itype = _nested(fields, "issuetype", "name") or "Unknown"
-            stats["type_counts"][itype] += 1
+    for issue in issues:
+        fields = issue.get("fields", {}) or {}
+        itype = _nested(fields, "issuetype", "name") or "Unknown"
+        stats["type_counts"][itype] += 1
 
-            status = _nested(fields, "status", "name") or "Unknown"
-            stats["status_counts"][status] += 1
+        status = _nested(fields, "status", "name") or "Unknown"
+        stats["status_counts"][status] += 1
 
-            priority = _nested(fields, "priority", "name") or "None"
-            stats["priority_counts"][priority] += 1
+        priority = _nested(fields, "priority", "name") or "None"
+        stats["priority_counts"][priority] += 1
 
-            assignee = _nested(fields, "assignee", "displayName") or "Unassigned"
-            stats["assignees"][assignee] += 1
+        assignee = _nested(fields, "assignee", "displayName") or "Unassigned"
+        stats["assignees"][assignee] += 1
 
-            comments = (
-                (fields.get("comment") or {}).get("comments") or []
-            )
-            stats["comment_count"] += len(comments)
+        comments = (
+            (fields.get("comment") or {}).get("comments") or []
+        )
+        stats["comment_count"] += len(comments)
 
-            attachments = fields.get("attachment") or []
-            stats["attachment_count"] += len(attachments)
+        attachments = fields.get("attachment") or []
+        stats["attachment_count"] += len(attachments)
 
     # Worklogs
-    worklogs_path = os.path.join(backup_dir, "worklogs", "worklogs.json")
-    if os.path.exists(worklogs_path):
-        worklogs = load_json(worklogs_path)
-        for logs in worklogs.values():
-            stats["worklog_count"] += len(logs)
+    worklogs = _read(backup_dir, "worklogs", "worklogs.json") or {}
+    stats["worklog_count"] = sum(len(logs) for logs in worklogs.values())
 
-    # Components
-    comp_path = os.path.join(backup_dir, "components.json")
-    if os.path.exists(comp_path):
-        stats["component_count"] = len(load_json(comp_path))
-
-    # Versions
-    ver_path = os.path.join(backup_dir, "versions.json")
-    if os.path.exists(ver_path):
-        stats["version_count"] = len(load_json(ver_path))
+    # Components and versions
+    stats["component_count"] = len(_read(backup_dir, "components.json") or [])
+    stats["version_count"] = len(_read(backup_dir, "versions.json") or [])
 
     return stats
 
@@ -321,22 +393,23 @@ def _nested(data: dict, key1: str, key2: str) -> str:
     return ((data.get(key1) or {}).get(key2) or "")
 
 
-def _story_points(fields: dict) -> str:
-    """Extract story points from known custom fields."""
-    for key in ("story_points", "customfield_10016"):
+def _story_points(fields: dict, ids: list[str]) -> str:
+    """Extract story points from the custom fields with these ids."""
+    for key in ("story_points", *ids):
         val = fields.get(key)
         if val is not None:
             return str(val)
     return ""
 
 
-def _epic_link(fields: dict) -> str:
-    """Extract epic link from known custom fields."""
-    epic = fields.get("customfield_10008")
-    if isinstance(epic, dict):
-        return epic.get("key", "")
-    if isinstance(epic, str):
-        return epic
+def _epic_link(fields: dict, ids: list[str]) -> str:
+    """Extract the epic link from the custom fields with these ids."""
+    for key in ids:
+        epic = fields.get(key)
+        if isinstance(epic, dict):
+            return epic.get("key", "")
+        if isinstance(epic, str):
+            return epic
     return ""
 
 
