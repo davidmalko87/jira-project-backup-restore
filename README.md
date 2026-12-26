@@ -359,6 +359,16 @@ See [CHANGELOG.md](https://github.com/davidmalko87/jira-project-backup-restore/b
 
 See [CONTRIBUTING.md](https://github.com/davidmalko87/jira-project-backup-restore/blob/master/CONTRIBUTING.md) for the development setup, the versioning policy, and the release steps.
 
+## Contributors
+
+Thanks to everyone who makes this tool better with code, bug reports and ideas:
+
+- [@scrobbleme](https://github.com/scrobbleme): 6 reports and ideas behind version 1.6.0 ([#30](https://github.com/davidmalko87/jira-project-backup-restore/issues/30) to [#35](https://github.com/davidmalko87/jira-project-backup-restore/issues/35))
+- [@WhiskeyMcFumble](https://github.com/WhiskeyMcFumble): HTML export and safe file names ([#36](https://github.com/davidmalko87/jira-project-backup-restore/pull/36))
+- [@LexPS75](https://github.com/LexPS75): lower memory use on large projects ([#25](https://github.com/davidmalko87/jira-project-backup-restore/issues/25))
+
+Found a bug or have an idea? [Open an issue](https://github.com/davidmalko87/jira-project-backup-restore/issues/new/choose).
+
 ## License
 
 [MIT](https://github.com/davidmalko87/jira-project-backup-restore/blob/master/LICENSE)
